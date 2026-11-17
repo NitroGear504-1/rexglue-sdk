@@ -38,6 +38,8 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(bool, dxbc_disasm_dxilconv, false, "Dump DXIL conversion disassembly");
   REX_SETTING(i32, pipeline_creation_threads, -1,
               "Number of pipeline creation threads, -1 for auto", Range{-1, 32}, kRestart);
+  REX_SETTING(bool, async_pipeline_nonblocking, false,
+              "Keep translation and pipeline creation on workers; skip pending visual draws", kStartupOnly);
   REX_SETTING(bool, tessellation_wireframe, false, "Render tessellation as wireframe");
   REX_SETTING(bool, native_stencil_value_output, true, "Enable native stencil value output");
   REX_SETTING(bool, use_fuzzy_alpha_epsilon, false,

@@ -18,6 +18,7 @@
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include <rex/math.h>
+#include "gpu/xenos/vulkan/gpu_timestamp_probe.h"
 
 namespace rex::gpu::vulkan {
 
@@ -31,7 +32,7 @@ void DeferredCommandBuffer::Reset() {
   command_stream_.Clear();
 }
 
-void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer, GpuTimestampProbe* probe) {
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -40,6 +41,8 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       command_processor_.GetVulkanDevice()->GetFunctions();
   const uintmax_t* stream = command_stream_.Data();
   size_t stream_remaining = command_stream_.Size();
+  VkPipeline graphics_pipeline = VK_NULL_HANDLE;
+  VkPipeline compute_pipeline = VK_NULL_HANDLE;
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -98,6 +101,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkBindPipeline: {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
+        (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? compute_pipeline : graphics_pipeline) = args.pipeline;
         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point, args.pipeline);
       } break;
 
@@ -164,20 +168,26 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkDispatch: {
         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+        const bool timed = probe && probe->Begin(command_buffer, "dispatch", compute_pipeline);
         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
                           args.group_count_z);
+        if (timed) probe->End(command_buffer);
       } break;
 
       case Command::kVkDraw: {
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+        const bool timed = probe && probe->Begin(command_buffer, "draw", graphics_pipeline);
         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
                       args.first_instance);
+        if (timed) probe->End(command_buffer);
       } break;
 
       case Command::kVkDrawIndexed: {
         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
+        const bool timed = probe && probe->Begin(command_buffer, "draw", graphics_pipeline);
         dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
                              args.first_index, args.vertex_offset, args.first_instance);
+        if (timed) probe->End(command_buffer);
       } break;
 
       case Command::kVkEndQuery: {

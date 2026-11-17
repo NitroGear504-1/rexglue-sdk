@@ -24,6 +24,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
+#include "gpu/xenos/diagnostic_timing.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 #include "gpu/xenos/physical_memory.h"
 #include <rex/xenos/texture.h>
@@ -582,6 +583,7 @@ void CommandProcessor::PrepareForWait() {}
 void CommandProcessor::ReturnFromWait() {}
 
 u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+  diagnostic::Scope timing(diagnostic::Stage::kPrimary);
   REX_PROFILE_SCOPE("gpu");
 
   u8* primary_buffer =
@@ -595,11 +597,12 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
   reader.SetWriteOffset(write_index * sizeof(u32));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) break;  // A cancelled WAIT_REG_MEM is normal during shutdown.
       REXGPU_ERROR("primary ring buffer failed to execute a packet");
       REX_ASSERT_ALWAYS();
       break;
     }
-  } while (reader.GetReadCount());
+  } while (worker_running_ && reader.GetReadCount());
 
   OnPrimaryBufferEnd();
 
@@ -618,11 +621,12 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
   reader.SetWriteOffset(count * sizeof(u32));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) break;
       REXGPU_ERROR("indirect buffer failed to execute a packet");
       REX_ASSERT_ALWAYS();
       break;
     }
-  } while (reader.GetReadCount());
+  } while (worker_running_ && reader.GetReadCount());
 }
 
 void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
@@ -635,11 +639,12 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
   reader.SetWriteOffset(count * sizeof(u32));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) break;
       REXGPU_ERROR("ExecutePacket failed to execute a packet");
       REX_ASSERT_ALWAYS();
       break;
     }
-  } while (reader.GetReadCount());
+  } while (worker_running_ && reader.GetReadCount());
 }
 
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
@@ -940,6 +945,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                                                        [[maybe_unused]] u32 packet,
                                                        [[maybe_unused]] u32 count) {
   REX_PROFILE_SCOPE("gpu");
+  diagnostic::Scope timing(diagnostic::Stage::kPacketWait);
 
   u32 wait_info = reader->ReadAndSwap<u32>();
   u32 poll_reg_addr = reader->ReadAndSwap<u32>();

@@ -160,12 +160,12 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
     u64 vsync_interval_ticks =
         std::max(static_cast<u64>(1),
                  static_cast<u64>(static_cast<f64>(guest_tick_frequency) / refresh_rate_hz));
-    u64 no_vsync_interval_ticks = std::max(static_cast<u64>(1), guest_tick_frequency / 1000);
     const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
     constexpr std::chrono::milliseconds kLongestSleep{50};
     u64 last_frame_time = Clock::QueryGuestTickCount();
     while (vsync_worker_running_) {
-      u64 interval_ticks = IsVSyncEnabled() ? vsync_interval_ticks : no_vsync_interval_ticks;
+      // Host presentation policy must not accelerate the guest's VBlank clock.
+      const u64 interval_ticks = vsync_interval_ticks;
       DeliverVblanks(
           Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kMaxVblankCatchUp,
           [this] { MarkVblank(); }, [this] { return vsync_worker_running_.load(); });

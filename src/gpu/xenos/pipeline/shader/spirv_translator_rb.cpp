@@ -1276,6 +1276,23 @@ void SPIRVShaderTranslator::FSILoadSampleMask(spv::Id msaa_samples) {
           builder_->createAccessChain(spv::StorageClassInput, input_sample_mask_, id_vector_temp_),
           spv::NoPrecision));
 
+  if (features_.fsi_single_sample_coverage) {
+    // Rasterize at the pixel center but keep guest sample addresses and resolve
+    // counts intact. Every guest sample gets the same geometric coverage. This
+    // is an edge-AA tradeoff, not a change to the guest's EDRAM allocation.
+    const spv::Id samples = builder_->createBinOp(spv::OpShiftLeftLogical, type_uint,
+                                                 const_uint_1, msaa_samples);
+    const spv::Id full_mask = builder_->createBinOp(
+        spv::OpISub, type_uint,
+        builder_->createBinOp(spv::OpShiftLeftLogical, type_uint, const_uint_1, samples),
+        const_uint_1);
+    main_fsi_sample_mask_ = builder_->createTriOp(
+        spv::OpSelect, type_uint,
+        builder_->createBinOp(spv::OpINotEqual, type_bool, input_sample_mask_value, const_uint_0_),
+        full_mask, const_uint_0_);
+    return;
+  }
+
   spv::Block& block_msaa_head = *builder_->getBuildPoint();
   spv::Block& block_msaa_1x = builder_->makeNewBlock();
   spv::Block& block_msaa_2x = builder_->makeNewBlock();

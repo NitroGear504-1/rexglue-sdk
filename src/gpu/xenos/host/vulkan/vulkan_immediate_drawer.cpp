@@ -73,6 +73,8 @@ VulkanImmediateDrawer::~VulkanImmediateDrawer() {
     dfn.vkDestroyBuffer(device, submitted_texture_upload_buffer.buffer, nullptr);
     dfn.vkFreeMemory(device, submitted_texture_upload_buffer.buffer_memory, nullptr);
   }
+
+  texture_upload_buffers_submitted_.clear();
   for (PendingTextureUpload& pending_texture_upload : texture_uploads_pending_) {
     dfn.vkDestroyBuffer(device, pending_texture_upload.buffer, nullptr);
     dfn.vkFreeMemory(device, pending_texture_upload.buffer_memory, nullptr);
@@ -478,6 +480,7 @@ void VulkanImmediateDrawer::OnLeavePresenter() {
     dfn.vkFreeMemory(device, submitted_texture_upload_buffer.buffer_memory, nullptr);
   }
 
+  texture_upload_buffers_submitted_.clear();
   vertex_buffer_pool_->ResetSubmissionTimeline();
 
   last_paint_submission_index_ = 0;
@@ -922,6 +925,13 @@ void VulkanImmediateDrawer::DestroyTextureResource(VulkanOverlayTexture::Resourc
 void VulkanImmediateDrawer::OnImmediateTextureDestroyed(VulkanOverlayTexture& texture) {
   size_t pending_upload_index = texture.pending_upload_index;
   if (pending_upload_index != SIZE_MAX) {
+    // An unsubmitted upload has no fence owner to reclaim its staging buffer.
+    // Release it before swapping the last upload into this slot.
+    const auto& dfn = vulkan_device_->GetFunctions();
+    const VkDevice device = vulkan_device_->GetDevice();
+    PendingTextureUpload& removed_upload = texture_uploads_pending_[pending_upload_index];
+    dfn.vkDestroyBuffer(device, removed_upload.buffer, nullptr);
+    dfn.vkFreeMemory(device, removed_upload.buffer_memory, nullptr);
     if (pending_upload_index + 1 < texture_uploads_pending_.size()) {
       PendingTextureUpload& pending_upload = texture_uploads_pending_[pending_upload_index];
       pending_upload = texture_uploads_pending_.back();
