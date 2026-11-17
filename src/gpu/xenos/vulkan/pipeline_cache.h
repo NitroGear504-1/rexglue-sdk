@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -93,7 +94,7 @@ class VulkanPipelineCache {
       xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const;
 
   bool TranslateShaders(VulkanShader::VulkanTranslation* vertex_shader,
-                        VulkanShader::VulkanTranslation* pixel_shader);
+                        VulkanShader::VulkanTranslation* pixel_shader, bool* pending_out = nullptr);
   bool ConfigurePipeline(
       VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -376,6 +377,19 @@ class VulkanPipelineCache {
 
   string::StringBuffer ucode_disasm_buffer_;
   std::unique_ptr<SPIRVShaderTranslator> shader_translator_;
+  // Futures publish translation/module writes before the processor reads them.
+  std::mutex translation_mutex_;
+  struct TranslationWork {
+    VulkanShader::VulkanTranslation* translation = nullptr;
+    std::promise<bool> completion;
+  };
+  std::mutex translation_queue_mutex_;
+  std::condition_variable translation_wake_;
+  std::deque<TranslationWork> translation_queue_;
+  bool translation_shutdown_ = false;
+  std::unique_ptr<rex::platform::Thread> translation_thread_;
+  std::unordered_map<VulkanShader::VulkanTranslation*, std::future<bool>> translation_futures_;
+  void TranslationThread();
 
   struct LayoutUID {
     size_t uid;

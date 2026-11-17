@@ -24,6 +24,7 @@
 namespace rex::gpu::vulkan {
 
 class VulkanCommandProcessor;
+class GpuTimestampProbe;
 
 class DeferredCommandBuffer {
  public:
@@ -31,7 +32,7 @@ class DeferredCommandBuffer {
                         size_t initial_size_bytes = size_t{1024} * 1024);
 
   void Reset();
-  void Execute(VkCommandBuffer command_buffer);
+  void Execute(VkCommandBuffer command_buffer, GpuTimestampProbe* probe = nullptr);
 
   // render_pass_begin->pNext must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,

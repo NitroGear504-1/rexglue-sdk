@@ -109,6 +109,10 @@ class PipelineCache {
     return reinterpret_cast<const Pipeline*>(handle)->state.load(std::memory_order_acquire);
   }
 
+  ID3D12RootSignature* GetRootSignatureByHandle(void* handle) const {
+    return reinterpret_cast<const Pipeline*>(handle)->root_signature.load(std::memory_order_acquire);
+  }
+
  private:
   REX_PACKED_STRUCT(ShaderStoredHeader, {
     u64 ucode_data_hash;

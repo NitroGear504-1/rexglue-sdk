@@ -54,9 +54,6 @@ VulkanPresenter::PaintContext::Submission::~Submission() {
     dfn.vkDestroyCommandPool(device, draw_command_pool_, nullptr);
   }
 
-  if (present_semaphore_ != VK_NULL_HANDLE) {
-    dfn.vkDestroySemaphore(device, present_semaphore_, nullptr);
-  }
   if (acquire_semaphore_ != VK_NULL_HANDLE) {
     dfn.vkDestroySemaphore(device, acquire_semaphore_, nullptr);
   }
@@ -74,12 +71,6 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
       VK_SUCCESS) {
     REXUI_FAIL(false,
                "VulkanPresenter: Failed to create a swapchain image acquisition "
-               "semaphore");
-  }
-  if (dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr, &present_semaphore_) !=
-      VK_SUCCESS) {
-    REXUI_FAIL(false,
-               "VulkanPresenter: Failed to create a swapchain image presentation "
                "semaphore");
   }
 
@@ -509,7 +500,17 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
       paint_context_.DestroySwapchainAndVulkanSurface();
       return SurfacePaintConnectResult::kFailure;
     }
-    paint_context_.swapchain_framebuffers.emplace_back(image_view, framebuffer);
+    VkSemaphoreCreateInfo present_semaphore_info{};
+    present_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore present_semaphore;
+    if (dfn.vkCreateSemaphore(device, &present_semaphore_info, nullptr, &present_semaphore) != VK_SUCCESS) {
+      REXUI_ERROR("VulkanPresenter: Failed to create an image presentation semaphore");
+      dfn.vkDestroyFramebuffer(device, framebuffer, nullptr);
+      dfn.vkDestroyImageView(device, image_view, nullptr);
+      paint_context_.DestroySwapchainAndVulkanSurface();
+      return SurfacePaintConnectResult::kFailure;
+    }
+    paint_context_.swapchain_framebuffers.emplace_back(image_view, framebuffer, present_semaphore);
   }
 
   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
@@ -842,10 +843,22 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
   if (swapchain != VK_NULL_HANDLE) {
     submission_tracker.AwaitAllSubmissionsCompletion();
+    // Submission fences precede vkQueuePresentKHR. Await the presentation queue
+    // too before retiring its images/semaphores or destroying the swapchain.
+    const auto wait_idle = reinterpret_cast<PFN_vkQueueWaitIdle>(
+        vulkan_device->GetVulkanInstance()->GetFunctions().vkGetDeviceProcAddr(
+            vulkan_device->GetDevice(), "vkQueueWaitIdle"));
+    REX_ASSERT(wait_idle != nullptr);
+    auto queue = vulkan_device->AcquireQueue(present_queue_family, 0);
+    const VkResult result = wait_idle(queue.GetQueue());
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+      REXUI_WARN("VulkanPresenter: presentation queue retirement returned {}", static_cast<int>(result));
+    }
   }
   const VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
   for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
+    dfn.vkDestroySemaphore(device, framebuffer.present_semaphore, nullptr);
     dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
     dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
   }
@@ -1312,7 +1325,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
     paint_context_.ui_setup_command_buffer_current_index = SIZE_MAX;
   }
   command_buffers[command_buffer_count++] = draw_command_buffer;
-  VkSemaphore present_semaphore = paint_submission.GetPresentSemaphore();
+  VkSemaphore present_semaphore = paint_context_.swapchain_framebuffers[swapchain_image_index].present_semaphore;
   VkSubmitInfo submit_info;
   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submit_info.pNext = nullptr;

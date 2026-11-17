@@ -32,6 +32,12 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, async_skip_incomplete_frames, true,
               "When async shader compilation is enabled, skip presenting frames that used "
               "placeholder pipelines to avoid visible flashing");
+  REX_SETTING(bool, async_pipeline_nonblocking, false,
+              "Queue real pipelines without compiling placeholders or waiting at submission. "
+              "Unready draws are skipped; use cached prewarming for complete frames", kStartupOnly);
+  REX_SETTING(bool, fsi_single_sample_coverage, false,
+              "Experimental FSI center-sample raster coverage, replicated to all guest samples. "
+              "Removes geometric edge AA, preserves guest EDRAM layout and resolve sample counts", kStartupOnly);
   REX_SETTING(bool, submit_on_primary_buffer_end, true,
               "Submit command buffer when PM4 primary buffer ends");
   REX_SETTING(bool, dynamic_rendering, true,

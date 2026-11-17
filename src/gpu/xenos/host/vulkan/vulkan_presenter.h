@@ -132,8 +132,7 @@ class VulkanPresenter final : public Presenter {
   }
 
   /**
-   * Awaits all paint submissions, then destroys the swapchain before the semaphore that
-   * vkQueuePresentKHR waits on.
+   * Awaits paint submissions and retires the swapchain and its image presentation semaphores.
    */
   ~VulkanPresenter();
 
@@ -280,7 +279,6 @@ class VulkanPresenter final : public Presenter {
       ~Submission();
 
       VkSemaphore GetAcquireSemaphore() const { return acquire_semaphore_; }
-      VkSemaphore GetPresentSemaphore() const { return present_semaphore_; }
       VkCommandPool GetDrawCommandPool() const { return draw_command_pool_; }
       VkCommandBuffer GetDrawCommandBuffer() const { return draw_command_buffer_; }
 
@@ -289,7 +287,6 @@ class VulkanPresenter final : public Presenter {
 
       const VulkanDevice* vulkan_device_;
       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
-      VkSemaphore present_semaphore_ = VK_NULL_HANDLE;
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
     };
@@ -322,11 +319,14 @@ class VulkanPresenter final : public Presenter {
     };
 
     struct SwapchainFramebuffer {
-      SwapchainFramebuffer(VkImageView image_view, VkFramebuffer framebuffer)
-          : image_view(image_view), framebuffer(framebuffer) {}
+      SwapchainFramebuffer(VkImageView image_view, VkFramebuffer framebuffer, VkSemaphore present_semaphore)
+          : image_view(image_view), framebuffer(framebuffer), present_semaphore(present_semaphore) {}
 
       VkImageView image_view;
       VkFramebuffer framebuffer;
+      // Reacquisition of this image guarantees its previous presentation wait
+      // has consumed the semaphore. A CPU submission fence cannot guarantee it.
+      VkSemaphore present_semaphore;
     };
 
     explicit PaintContext(const VulkanDevice* const vulkan_device)
