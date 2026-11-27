@@ -43,6 +43,11 @@ class REX_HID_API InputSettings final : public SettingOwner {
   REX_SETTING(bool, mnk_mouse, false, "The mouse moves the right stick");
   REX_SETTING(f64, mnk_sensitivity, 1.0, "Mouse to stick sensitivity", Range{0.01, 100.0});
   REX_SETTING(bool, mnk_passthrough, false, "Keys reach the title as keystrokes");
+  REX_SETTING(bool, mnk_invert_y, false, "Invert the mouse Y axis");
+  REX_SETTING(i32, mnk_stick_limit, 32767, "Largest mouse contribution to the right stick",
+              Range{0, 32767});
+  REX_SETTING(i32, mnk_stick_carrier, 0, "Right stick carrier the mouse publishes with every move",
+              Range{0, 32767});
 };
 
 /**
