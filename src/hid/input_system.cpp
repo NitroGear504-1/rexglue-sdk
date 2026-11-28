@@ -93,6 +93,7 @@ struct InputSystem::State {
   std::atomic<bool> moved{false};
   std::atomic<f32> motion_dx{0.0f};
   std::atomic<f32> motion_dy{0.0f};
+  std::atomic<double> motion_added_dx{0.0};
   std::atomic<i32> wheel_accum{0};
   std::atomic<f32> wheel_remainder{0.0f};
   std::atomic<i32> wheel_taken{0};
@@ -631,9 +632,23 @@ void InputSystem::OnInputEvent(InputEvent& event) {
           state.captured.load(std::memory_order_relaxed) &&
           (state.keyboard_mouse->IsPointerLockWanted() ||
            state.requested_mode.load(std::memory_order_relaxed) == PointerMode::kLocked);
+      {
+        detail::MouseProbeLog<4> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO(
+              "IRONMAN_MOUSE_PROBE gate locked={} focused={} captured={} pointer_lock={} mode={} "
+              "added={:.0f}",
+              locked ? 1 : 0, state.focused.load(std::memory_order_relaxed) ? 1 : 0,
+              state.captured.load(std::memory_order_relaxed) ? 1 : 0,
+              state.keyboard_mouse->IsPointerLockWanted() ? 1 : 0,
+              static_cast<int>(state.requested_mode.load(std::memory_order_relaxed)),
+              state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       if (locked) {
         state.motion_dx.fetch_add(event.dx, std::memory_order_relaxed);
         state.motion_dy.fetch_add(event.dy, std::memory_order_relaxed);
+        state.motion_added_dx.fetch_add(static_cast<double>(event.dx), std::memory_order_relaxed);
       } else {
         const f32 previous_x = state.x.exchange(event.x, std::memory_order_relaxed);
         const f32 previous_y = state.y.exchange(event.y, std::memory_order_relaxed);
@@ -661,9 +676,24 @@ void InputSystem::OnInputEvent(InputEvent& event) {
     }
     case Type::kFocusGained:
       state.focused.store(true, std::memory_order_relaxed);
+      {
+        detail::MouseProbeLog<5> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO("IRONMAN_MOUSE_PROBE focus gained added={:.0f}",
+                      state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       break;
     case Type::kFocusLost:
       state.focused.store(false, std::memory_order_relaxed);
+      {
+        detail::MouseProbeLog<6> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO("IRONMAN_MOUSE_PROBE focus lost pending_dx={:.0f} added={:.0f}",
+                      state.motion_dx.load(std::memory_order_relaxed),
+                      state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       for (auto& word : state.keys) {
         word.store(0, std::memory_order_relaxed);
       }
