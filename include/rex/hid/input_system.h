@@ -258,4 +258,20 @@ REX_DECLARE_INTERFACE(IInputSystem, 2)
   [[nodiscard]] virtual std::string InputSourceToString(const InputSource& source) const = 0;
 };
 
+/**
+ * A thread-safe, read-only snapshot of one user's physical right stick, published from the
+ * InputSystem's ReadRawLocked polling path. Synthetic keyboard/mouse and idle devices never
+ * contribute; only physical controllers are reported. The values respect the right-stick
+ * deadzone and are neutralised while input is blocked. The snapshot is invalidated (valid = false)
+ * on disconnect or a failed read so callers never mistake a stale sample for a fresh one.
+ */
+struct RightStickSnapshot {
+  u32 sequence = 0;   /**< Increases on every successful physical read of this user. */
+  u64 timestamp = 0;  /**< Host uptime, in milliseconds, when the sample was taken. */
+  bool valid = false; /**< True when a physical controller answered this sample. */
+  bool available = false; /**< True when a physical controller is assigned to this user. */
+  i16 thumb_rx = 0;   /**< Deadzoned physical right stick X, centred on 0, positive right. */
+  i16 thumb_ry = 0;   /**< Deadzoned physical right stick Y, centred on 0, positive up. */
+};
+
 }  // namespace rex::hid
