@@ -38,6 +38,20 @@ class InputSystem final : public rex::hid::IInputSystem {
   [[nodiscard]] Result<rex::hid::PadKeystroke> GetKeystroke(u32 user,
                                                             KeystrokeSource sources) override;
   [[nodiscard]] Result<rex::hid::PadInfo> GetPadInfo(u32 user) override;
+
+  /**
+   * Returns a read-only, thread-safe snapshot of the user's physical right stick.
+   *
+   * The snapshot is published from the ReadRawLocked polling path and is not polled again by this
+   * accessor. Synthetic keyboard/mouse and idle devices never contribute; only physical controllers
+   * are reported. The values respect the right-stick deadzone and are neutralised while input is
+   * blocked. The snapshot is invalidated (valid = false) on disconnect or a failed read.
+   *
+   * @param user Slot 0 to 3.
+   * @return The snapshot, with valid = false when no physical controller answers for the user.
+   */
+  [[nodiscard]] rex::hid::RightStickSnapshot GetRightStickSnapshot(u32 user) const;
+
   [[nodiscard]] ScopeGuard OnConnectionChange(
       MoveOnlyFunction<void(u32 user, bool connected)> fn) override;
   void AcquireUIBlock() override;

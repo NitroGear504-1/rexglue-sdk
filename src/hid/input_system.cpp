@@ -57,7 +57,7 @@ struct InputSystem::State {
             std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {}
 
   InputSystem& owner;
-  std::mutex mutex;
+  mutable std::mutex mutex;
   std::shared_ptr<ListenerList> listeners;
 
   hid::BindingSet bindings;
@@ -80,6 +80,7 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::array<rex::hid::RightStickSnapshot, detail::kMaxUsers> right_stick_snapshot{};
 
   std::atomic<bool> focused{true};
   std::atomic<bool> captured{true};
@@ -245,6 +246,30 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
       any = true;
     } else {
       detail::MergeInto(merged, *state);
+    }
+  }
+  // Publish the physical right-stick snapshot for this user. Synthetic keyboard/mouse and idle
+  // devices never contribute; only physical controllers are reported. The values respect the
+  // right-stick deadzone and are neutralised while input is blocked. A disconnect or a failed
+  // read invalidates the snapshot so callers never mistake a stale sample for a fresh one.
+  {
+    const f64 right_deadzone = owner.GetSettings().right_stick_deadzone.Get();
+    const bool blocked = ui_blocks.load(std::memory_order_relaxed) > 0;
+    auto& snap = right_stick_snapshot[user];
+    if (controller_any) {
+      rex::hid::PadState ctrl = controller;
+      detail::ApplyDeadzones(ctrl, 0.0, right_deadzone);
+      snap.available = true;
+      snap.valid = true;
+      ++snap.sequence;
+      snap.timestamp = rex::Clock::QueryHostUptimeMillis();
+      snap.thumb_rx = blocked ? 0 : ctrl.thumb_rx;
+      snap.thumb_ry = blocked ? 0 : ctrl.thumb_ry;
+    } else {
+      snap.available = false;
+      snap.valid = false;
+      snap.thumb_rx = 0;
+      snap.thumb_ry = 0;
     }
   }
   if (!any) {
@@ -560,6 +585,15 @@ Result<rex::hid::PadInfo> InputSystem::GetPadInfo(u32 user) {
   }
   state.Fire(events);
   return result;
+}
+
+rex::hid::RightStickSnapshot InputSystem::GetRightStickSnapshot(u32 user) const {
+  const State& state = *state_;
+  std::lock_guard lock(state.mutex);
+  if (user >= detail::kMaxUsers) {
+    return {};
+  }
+  return state.right_stick_snapshot[user];
 }
 
 ScopeGuard InputSystem::OnConnectionChange(MoveOnlyFunction<void(u32 user, bool connected)> fn) {

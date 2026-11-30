@@ -13,6 +13,8 @@
 #include "input_harness.h"
 #include "../ui/ui_harness.h"
 
+#include "hid/input_system.h"
+
 #include <mutex>
 #include <string>
 #include <utility>
@@ -454,4 +456,79 @@ REX_TEST_CASE("a keyboard keystroke stays queued while only the pad is asked for
   CHECK(stroke->virtual_key != 0);
   CHECK_FALSE(input.GetKeystroke(0, kAllSources).has_value());
   app.Shutdown();
+}
+
+REX_TEST_CASE("right stick snapshot reports the physical controller", "[hid]") {
+  rex::hid::InputSystem input;
+  auto driver = std::make_unique<FakeDriver<0>>();
+  rex::hid::IInputDriver* const drivers[] = {driver.get()};
+  REQUIRE(input.Start(drivers).has_value());
+
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  state.thumb_ry = -5678;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+
+  auto reading = input.GetState(0);
+  REQUIRE(reading.has_value());
+
+  auto snap = input.GetRightStickSnapshot(0);
+  CHECK(snap.available);
+  CHECK(snap.valid);
+  CHECK(snap.thumb_rx == 1234);
+  CHECK(snap.thumb_ry == -5678);
+  CHECK(snap.sequence >= 1);
+  CHECK(snap.timestamp != 0);
+}
+
+REX_TEST_CASE("right stick snapshot invalidates on disconnect", "[hid]") {
+  rex::hid::InputSystem input;
+  auto driver = std::make_unique<FakeDriver<0>>();
+  rex::hid::IInputDriver* const drivers[] = {driver.get()};
+  REQUIRE(input.Start(drivers).has_value());
+
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+  REQUIRE(input.GetState(0).has_value());
+  auto before = input.GetRightStickSnapshot(0);
+  CHECK(before.valid);
+  CHECK(before.thumb_rx == 1234);
+
+  // The physical controller disconnects; only synthetic keyboards/mouse and idle remain.
+  g_fake[0].devices.clear();
+  g_fake[0].states.clear();
+  g_fake[0].revision++;
+  REQUIRE(input.GetState(0).has_value());
+  auto after = input.GetRightStickSnapshot(0);
+  CHECK_FALSE(after.available);
+  CHECK_FALSE(after.valid);
+  CHECK(after.thumb_rx == 0);
+  CHECK(after.thumb_ry == 0);
+}
+
+REX_TEST_CASE("right stick snapshot respects the deadzone", "[hid]") {
+  rex::hid::InputSystem input;
+  auto driver = std::make_unique<FakeDriver<0>>();
+  rex::hid::IInputDriver* const drivers[] = {driver.get()};
+  REQUIRE(input.Start(drivers).has_value());
+
+  REQUIRE(input.GetSettings().right_stick_deadzone.Set(0.5));
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  state.thumb_ry = -5678;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+
+  REQUIRE(input.GetState(0).has_value());
+  auto snap = input.GetRightStickSnapshot(0);
+  CHECK(snap.valid);
+  // A 0.5 deadzone (radius 16383) neutralises the 1234/-5678 deflection.
+  CHECK(snap.thumb_rx == 0);
+  CHECK(snap.thumb_ry == 0);
 }
