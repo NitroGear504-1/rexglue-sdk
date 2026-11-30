@@ -216,10 +216,12 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
 }
 
 Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
-                                                              detail::MouseProbeSample* probe) {
-  if (user >= detail::kMaxUsers || users[user].empty()) {
-    auto& snap = right_stick_snapshot[user];
-    snap = rex::hid::RightStickSnapshot{};
+                                                               detail::MouseProbeSample* probe) {
+  if (user >= detail::kMaxUsers) {
+    return std::unexpected(NotFound("no pad is assigned to the user"));
+  }
+  if (users[user].empty()) {
+    right_stick_snapshot[user] = rex::hid::RightStickSnapshot{};
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
   rex::hid::PadState merged;
