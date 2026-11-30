@@ -595,6 +595,62 @@ REX_TEST_CASE("right stick snapshot zeroes values under UI block", "[hid]") {
   app.Shutdown();
 }
 
+REX_TEST_CASE("right stick snapshot rejects invalid user index", "[hid]") {
+  rex::hid::InputSystem input;
+  auto driver = std::make_unique<FakeDriver<0>>();
+  rex::hid::IInputDriver* const drivers[] = {driver.get()};
+  REQUIRE(input.Start(drivers).has_value());
+
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+  REQUIRE(input.GetState(0).has_value());
+
+  // Out-of-range user indices must return a neutral snapshot without accessing
+  // per-user arrays out of bounds.
+  auto snap = input.GetRightStickSnapshot(rex::hid::IInputSystem::kMaxUsers);
+  CHECK_FALSE(snap.available);
+  CHECK_FALSE(snap.valid);
+  CHECK(snap.thumb_rx == 0);
+  CHECK(snap.thumb_ry == 0);
+  snap = input.GetRightStickSnapshot(rex::hid::IInputSystem::kMaxUsers + 1);
+  CHECK_FALSE(snap.available);
+  CHECK_FALSE(snap.valid);
+  CHECK(snap.thumb_rx == 0);
+  CHECK(snap.thumb_ry == 0);
+}
+
+REX_TEST_CASE("right stick snapshot zeroes values under UI block without poll", "[hid]") {
+  rex::test_ui::UIApp app;
+  app.input_drivers = "fake_a";
+  REQUIRE(app.Start());
+  rex::hid::IInputSystem& input = app.GetInput();
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  state.thumb_ry = -5678;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+
+  // Establish a valid snapshot via one poll.
+  REQUIRE(input.GetState(0).has_value());
+  auto before = input.GetRightStickSnapshot(0);
+  CHECK(before.valid);
+  CHECK(before.thumb_rx == 1234);
+
+  // Block UI and read the snapshot again with no intervening GetState call.
+  input.AcquireUIBlock();
+  auto blocked = input.GetRightStickSnapshot(0);
+  CHECK(blocked.valid);
+  CHECK(blocked.thumb_rx == 0);
+  CHECK(blocked.thumb_ry == 0);
+  input.ReleaseUIBlock();
+
+  app.Shutdown();
+}
+
 REX_TEST_CASE("right stick snapshot respects the deadzone", "[hid]") {
   rex::hid::InputSystem input;
   auto driver = std::make_unique<FakeDriver<0>>();

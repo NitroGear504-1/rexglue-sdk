@@ -172,6 +172,11 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
   }
   devices = std::move(seen);
   users = detail::AssignUsers(devices, owner.GetSettings().shared_pads.Get());
+  // Invalidate right-stick snapshots when device assignments change, so stale physical
+  // stick values are never exposed after a connect, disconnect, or re-assignment.
+  for (rex::hid::RightStickSnapshot& snap : right_stick_snapshot) {
+    snap = rex::hid::RightStickSnapshot{};
+  }
   UpdateConnectionsLocked(events);
 }
 
@@ -603,10 +608,16 @@ rex::hid::RightStickSnapshot InputSystem::GetRightStickSnapshot(u32 user) const 
   if (user >= detail::kMaxUsers) {
     return {};
   }
-  return state.right_stick_snapshot[user];
+  auto snap = state.right_stick_snapshot[user];
+  if (state.ui_blocks.load(std::memory_order_relaxed) > 0) {
+    snap.thumb_rx = 0;
+    snap.thumb_ry = 0;
+  }
+  return snap;
 }
 
-rex::hid::RightStickSnapshot rex::hid::IInputSystem::GetRightStickSnapshot(u32 user) const {
+rex::hid::RightStickSnapshot REX_HID_API rex::hid::IInputSystem::GetRightStickSnapshot(
+    u32 user) const {
   if (const auto* concrete = dynamic_cast<const InputSystem*>(this)) {
     return concrete->GetRightStickSnapshot(user);
   }

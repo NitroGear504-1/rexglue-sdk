@@ -285,7 +285,7 @@ REX_DECLARE_INTERFACE(IInputSystem, 2)
    * @param user Slot 0 to 3.
    * @return The snapshot, with valid = false when no physical controller answers for the user.
    */
-  [[nodiscard]] rex::hid::RightStickSnapshot GetRightStickSnapshot(u32 user) const;
+  [[nodiscard]] REX_HID_API rex::hid::RightStickSnapshot GetRightStickSnapshot(u32 user) const;
 };
 
 }  // namespace rex::hid
