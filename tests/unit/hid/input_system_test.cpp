@@ -483,6 +483,28 @@ REX_TEST_CASE("right stick snapshot reports the physical controller", "[hid]") {
   CHECK(snap.timestamp != 0);
 }
 
+REX_TEST_CASE("right stick snapshot accessible through IInputSystem pointer", "[hid]") {
+  rex::hid::InputSystem input;
+  auto driver = std::make_unique<FakeDriver<0>>();
+  rex::hid::IInputDriver* const drivers[] = {driver.get()};
+  REQUIRE(input.Start(drivers).has_value());
+
+  rex::hid::IInputSystem* iface = &input;
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 4321;
+  state.thumb_ry = -8765;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+
+  REQUIRE(iface->GetState(0).has_value());
+  auto snap = iface->GetRightStickSnapshot(0);
+  CHECK(snap.available);
+  CHECK(snap.valid);
+  CHECK(snap.thumb_rx == 4321);
+  CHECK(snap.thumb_ry == -8765);
+}
+
 REX_TEST_CASE("right stick snapshot invalidates on disconnect", "[hid]") {
   rex::hid::InputSystem input;
   auto driver = std::make_unique<FakeDriver<0>>();
@@ -509,6 +531,68 @@ REX_TEST_CASE("right stick snapshot invalidates on disconnect", "[hid]") {
   CHECK_FALSE(after.valid);
   CHECK(after.thumb_rx == 0);
   CHECK(after.thumb_ry == 0);
+}
+
+REX_TEST_CASE("right stick snapshot is invalid with idle only", "[hid]") {
+  Run("none", [](rex::hid::IInputSystem& input) {
+    // No physical driver; only the idle synthetic pad answers user 0.
+    auto reading = input.GetState(0);
+    REQUIRE(reading.has_value());
+    auto snap = input.GetRightStickSnapshot(0);
+    CHECK_FALSE(snap.available);
+    CHECK_FALSE(snap.valid);
+    CHECK(snap.thumb_rx == 0);
+    CHECK(snap.thumb_ry == 0);
+  });
+}
+
+REX_TEST_CASE("right stick snapshot is invalid with keyboard/mouse only", "[hid]") {
+  rex::test_ui::UIApp app;
+  app.input_drivers = "none";
+  REQUIRE(app.Start());
+  rex::hid::IInputSystem& input = app.GetInput();
+  REQUIRE(input.GetSettings().mnk_mode.Set(true));
+  // No physical driver; only the keyboard/mouse synthetic pad answers user 0.
+  auto reading = input.GetState(0);
+  REQUIRE(reading.has_value());
+  auto snap = input.GetRightStickSnapshot(0);
+  CHECK_FALSE(snap.available);
+  CHECK_FALSE(snap.valid);
+  CHECK(snap.thumb_rx == 0);
+  CHECK(snap.thumb_ry == 0);
+  app.Shutdown();
+}
+
+REX_TEST_CASE("right stick snapshot zeroes values under UI block", "[hid]") {
+  rex::test_ui::UIApp app;
+  app.input_drivers = "fake_a";
+  REQUIRE(app.Start());
+  rex::hid::IInputSystem& input = app.GetInput();
+  g_fake[0].devices = {MakePad(1, 0)};
+  rex::hid::PadState state;
+  state.thumb_rx = 1234;
+  state.thumb_ry = -5678;
+  g_fake[0].states[1] = state;
+  g_fake[0].revision++;
+
+  REQUIRE(input.GetState(0).has_value());
+  auto before = input.GetRightStickSnapshot(0);
+  CHECK(before.valid);
+  CHECK(before.thumb_rx == 1234);
+
+  input.AcquireUIBlock();
+  REQUIRE(input.GetState(0).has_value());
+  auto blocked = input.GetRightStickSnapshot(0);
+  CHECK(blocked.valid);
+  CHECK(blocked.thumb_rx == 0);
+  CHECK(blocked.thumb_ry == 0);
+
+  input.ReleaseUIBlock();
+  REQUIRE(input.GetState(0).has_value());
+  auto after = input.GetRightStickSnapshot(0);
+  CHECK(after.valid);
+  CHECK(after.thumb_rx == 1234);
+  app.Shutdown();
 }
 
 REX_TEST_CASE("right stick snapshot respects the deadzone", "[hid]") {
