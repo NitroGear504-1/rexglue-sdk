@@ -608,7 +608,7 @@ REX_TEST_CASE("right stick snapshot rejects invalid user index", "[hid]") {
   g_fake[0].revision++;
   REQUIRE(input.GetState(0).has_value());
 
-  // Out-of-range user indices must return a neutral snapshot without accessing
+  // Out-of-range user indices must return a neutral snapshot / error without accessing
   // per-user arrays out of bounds.
   auto snap = input.GetRightStickSnapshot(rex::hid::IInputSystem::kMaxUsers);
   CHECK_FALSE(snap.available);
@@ -620,6 +620,13 @@ REX_TEST_CASE("right stick snapshot rejects invalid user index", "[hid]") {
   CHECK_FALSE(snap.valid);
   CHECK(snap.thumb_rx == 0);
   CHECK(snap.thumb_ry == 0);
+
+  auto err = input.GetState(rex::hid::IInputSystem::kMaxUsers);
+  CHECK_FALSE(err.has_value());
+  CHECK(err.error().category == rex::ErrorCategory::kNotFound);
+  err = input.GetState(rex::hid::IInputSystem::kMaxUsers + 1);
+  CHECK_FALSE(err.has_value());
+  CHECK(err.error().category == rex::ErrorCategory::kNotFound);
 }
 
 REX_TEST_CASE("right stick snapshot zeroes values under UI block without poll", "[hid]") {
