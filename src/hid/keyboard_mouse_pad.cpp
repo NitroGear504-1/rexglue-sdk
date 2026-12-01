@@ -28,6 +28,26 @@ constexpr rex::hid::PadDeviceID kKeyboardMouseDevice = rex::hid::PadDeviceID{0x4
 constexpr size_t kMaxQueuedKeystrokes = 256;
 constexpr f64 kMouseBaseScale = 200.0;
 
+struct PartialHoverConfig {
+  bool enabled = false;
+  VirtualKey key = VirtualKey::kNone;
+};
+
+const PartialHoverConfig& PartialHover() {
+  // Title-specific, default-off experiment. No InputSettings/vtable extension.
+  static const PartialHoverConfig config = [] {
+    PartialHoverConfig c;
+    c.enabled = rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER").value_or("") == "1";
+    if (!c.enabled) return c;
+    c.key = rex::ParseVirtualKey(rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_KEY").value_or("V"));
+    // A spare letter avoids OS modifiers, F2 capture and pointer buttons. A
+    // configured key already used by ANY pad binding is rejected separately.
+    if (c.key < VirtualKey::kA || c.key > VirtualKey::kZ) c.enabled = false;
+    return c;
+  }();
+  return config;
+}
+
 std::atomic<u32> g_probe_motion_events{0};
 std::atomic<double> g_probe_motion_dx{0.0};
 std::atomic<double> g_probe_motion_dy{0.0};
@@ -246,6 +266,15 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
                                    "passthrough keeps the user free for a pad");
   }
 
+  // Report after the HID module has registered its logging category.
+  static const bool reported = [] {
+    REXHID_INFO("IronMan: partial-hover input experiment {} (key={}, pressure 128; existing left-trigger bind required)",
+        PartialHover().enabled ? "on" : "off",
+        rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_KEY").value_or("V"));
+    return true;
+  }();
+  (void)reported;
+
   const bool focused = focused_.load(std::memory_order_relaxed);
   pointer_lock_.store(settings_.mnk_mouse.Get() && focused, std::memory_order_relaxed);
   if (!focused) {
@@ -359,6 +388,15 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
     };
     state.buttons = buttons;
     state.left_trigger = IsPressed(kBindLeftTrigger) ? 0xFF : 0;
+    const auto& partial = PartialHover();
+    if (partial.enabled && state.left_trigger && key_down_[static_cast<u16>(partial.key)]) {
+      const bool conflict = std::ranges::any_of(binds_, [&](const auto& chords) {
+        return std::ranges::any_of(chords, [&](const KeyChord& chord) { return chord.key == partial.key; });
+      });
+      // Original ControlManager.lua maps nonzero LT below .99 to hoverVal=0;
+      // 128/255 is safely inside that band, not a new guest movement threshold.
+      if (!conflict) state.left_trigger = 128;
+    }
     state.right_trigger = IsPressed(kBindRightTrigger) ? 0xFF : 0;
     state.thumb_lx = clamp16(lx);
     state.thumb_ly = clamp16(ly);

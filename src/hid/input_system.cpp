@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 #include <rex/chrono.h>
 #include <rex/input_keys.h>
@@ -230,6 +231,7 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
   bool controller_any = false;
   i32 keyboard_rx = 0;
   i32 keyboard_ry = 0;
+  u8 keyboard_lt = 0, keyboard_rt = 0;
   for (const detail::DeviceKey& key : users[user]) {
     auto state = sources[key.source]->GetDeviceState(key.id);
     if (!state) {
@@ -250,6 +252,8 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
     if (key.source == keyboard_mouse_source) {
       keyboard_rx = state->thumb_rx;
       keyboard_ry = state->thumb_ry;
+      keyboard_lt = state->left_trigger;
+      keyboard_rt = state->right_trigger;
       continue;
     }
     // Only physical (non-synthetic) devices feed the right-stick snapshot. The idle device is
@@ -302,6 +306,15 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
     probe->controller_ry = controller_any ? controller.thumb_ry : 0;
     probe->merged_rx = merged.thumb_rx;
     probe->merged_ry = merged.thumb_ry;
+    if (detail::TriggerProbeEnabled()) {
+      probe->physical_valid = controller_any;
+      probe->physical_lt = controller.left_trigger;
+      probe->physical_rt = controller.right_trigger;
+      probe->synthetic_lt = keyboard_lt;
+      probe->synthetic_rt = keyboard_rt;
+      probe->merged_lt = merged.left_trigger;
+      probe->merged_rt = merged.right_trigger;
+    }
   }
   return merged;
 }
@@ -454,6 +467,38 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
     }
   }
   state.Fire(events);
+  if (user == 0 && detail::TriggerProbeEnabled()) {
+    // Observe this completed poll, never query devices again. The packet and
+    // steady-clock timestamp join the title's existing input/movement trace.
+    struct Trace {
+      std::mutex mutex;
+      FILE* file = nullptr;
+      std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
+      size_t rows = 0;
+      Trace() {
+        const auto path = rex::platform::GetEnvironmentValue("IRONMAN_TRIGGER_PROBE_FILE").value_or("");
+#if REX_PLATFORM_WIN32
+        (void)fopen_s(&file, path.c_str(), "wb");
+#else
+        file = std::fopen(path.c_str(), "wb");
+#endif
+      }
+      ~Trace() { if (file) std::fclose(file); }
+    };
+    static Trace trace;
+    std::lock_guard trace_lock(trace.mutex);
+    if (trace.file && trace.rows < 200000 && std::chrono::steady_clock::now() - trace.origin < std::chrono::seconds(600)) {
+      if (!trace.rows) std::fputs("time_us,success,packet,devices,physical_valid,physical_lt,physical_rt,synthetic_lt,synthetic_rt,merged_lt,merged_rt,delivered_lt,delivered_rt\n", trace.file);
+      const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      std::fprintf(trace.file, "%lld,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+          static_cast<long long>(now), unsigned(bool(result)), result ? result->packet : 0, probe.devices,
+          unsigned(probe.physical_valid), unsigned(probe.physical_lt), unsigned(probe.physical_rt),
+          unsigned(probe.synthetic_lt), unsigned(probe.synthetic_rt), unsigned(probe.merged_lt), unsigned(probe.merged_rt),
+          result ? unsigned(result->state.left_trigger) : 0, result ? unsigned(result->state.right_trigger) : 0);
+      if (++trace.rows % 128 == 0) std::fflush(trace.file);
+    }
+  }
   if (probe.valid && user == 0) {
     detail::MouseProbeLog<1> log;
     if (log.ShouldLog()) {

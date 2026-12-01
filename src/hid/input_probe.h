@@ -17,7 +17,15 @@ struct MouseProbeSample {
   i32 controller_ry = 0;
   i16 merged_rx = 0;
   i16 merged_ry = 0;
+  u8 physical_lt = 0, physical_rt = 0, synthetic_lt = 0, synthetic_rt = 0;
+  u8 merged_lt = 0, merged_rt = 0;
+  bool physical_valid = false;
 };
+
+inline bool TriggerProbeEnabled() {
+  static const bool enabled = rex::platform::GetEnvironmentValue("IRONMAN_TRIGGER_PROBE_FILE").has_value();
+  return enabled;
+}
 
 inline bool MouseProbeEnabled() {
   static const bool enabled =
