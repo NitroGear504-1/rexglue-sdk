@@ -55,7 +55,7 @@ struct InputSystem::State {
         listeners(std::make_shared<ListenerList>()),
         bindings(detail::kKeyBindDescs, "hid"),
         keyboard_mouse(
-            std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {}
+            std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused, captured, ui_blocks)) {}
 
   InputSystem& owner;
   mutable std::mutex mutex;
@@ -429,6 +429,7 @@ Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selecte
   State& state = *state_;
   state.keyboard_mouse->RefreshBinds();
   std::lock_guard lock(state.mutex);
+  state.keyboard_mouse->ResetHoverGesture();
   state.sources.assign(selected.begin(), selected.end());
   state.keyboard_mouse_source = static_cast<u32>(state.sources.size());
   state.sources.push_back(state.keyboard_mouse.get());
@@ -442,6 +443,7 @@ Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selecte
 void InputSystem::Stop() {
   State& state = *state_;
   std::lock_guard lock(state.mutex);
+  state.keyboard_mouse->Shutdown();
   state.sources.clear();
   state.devices.clear();
   state.users = {};
@@ -691,6 +693,7 @@ ScopeGuard InputSystem::OnConnectionChange(MoveOnlyFunction<void(u32 user, bool 
 
 void InputSystem::AcquireUIBlock() {
   state_->ui_blocks.fetch_add(1);
+  state_->keyboard_mouse->ResetHoverGesture();
 }
 
 void InputSystem::ReleaseUIBlock() {
@@ -707,6 +710,7 @@ void InputSystem::ReleaseUIBlock() {
       }
     }
     state.ui_blocks.fetch_sub(1);
+    state.keyboard_mouse->ResetHoverGesture();
   }
   state.Fire(events);
 }
@@ -826,7 +830,8 @@ void InputSystem::OnInputEvent(InputEvent& event) {
 }
 
 void InputSystem::SetInputCaptured(bool captured) {
-  state_->captured.store(captured, std::memory_order_relaxed);
+  if (state_->captured.exchange(captured, std::memory_order_relaxed) != captured)
+    state_->keyboard_mouse->ResetHoverGesture();
 }
 
 bool InputSystem::IsKeyDown(VirtualKey key) const {
@@ -898,7 +903,8 @@ i32 InputSystem::GetWheel() const {
 }
 
 void InputSystem::SetPointerMode(PointerMode mode) {
-  state_->requested_mode.store(mode, std::memory_order_relaxed);
+  if (state_->requested_mode.exchange(mode, std::memory_order_relaxed) != mode)
+    state_->keyboard_mouse->ResetHoverGesture();
   std::lock_guard lock(state_->pointer_mutex);
   if (state_->pointer_listener) {
     state_->pointer_listener();

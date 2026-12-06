@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <ranges>
 #include <utility>
@@ -30,6 +31,8 @@ constexpr f64 kMouseBaseScale = 200.0;
 
 struct PartialHoverConfig {
   bool enabled = false;
+  bool double_click = false;
+  std::chrono::milliseconds interval{250};
   VirtualKey key = VirtualKey::kNone;
 };
 
@@ -39,6 +42,18 @@ const PartialHoverConfig& PartialHover() {
     PartialHoverConfig c;
     c.enabled = rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER").value_or("") == "1";
     if (!c.enabled) return c;
+    const auto style = rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_STYLE").value_or("modifier");
+    if (style == "double_click") {
+      c.double_click = true;
+      const auto text = rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_DOUBLE_CLICK_MS").value_or("250");
+      unsigned ms = 0;
+      const auto result = std::from_chars(text.data(), text.data() + text.size(), ms);
+      if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || ms < 1 || ms > 2000)
+        c.enabled = false;
+      else c.interval = std::chrono::milliseconds(ms);
+      return c;
+    }
+    if (style != "modifier") { c.enabled = false; return c; }
     c.key = rex::ParseVirtualKey(rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_KEY").value_or("V"));
     // A spare letter avoids OS modifiers, F2 capture and pointer buttons. A
     // configured key already used by ANY pad binding is rejected separately.
@@ -186,8 +201,9 @@ Error NotConnected() {
 }  // namespace
 
 KeyboardMousePad::KeyboardMousePad(rex::hid::InputSettings& settings, hid::IBindingSet& bindings,
-                                   const std::atomic<bool>& focused)
-    : settings_(settings), bindings_(bindings), focused_(focused) {
+                                   const std::atomic<bool>& focused, const std::atomic<bool>& captured,
+                                   const std::atomic<i32>& ui_blocks)
+    : settings_(settings), bindings_(bindings), focused_(focused), captured_(captured), ui_blocks_(ui_blocks) {
   RefreshBinds();
 }
 
@@ -212,6 +228,15 @@ void KeyboardMousePad::RefreshBinds() {
   }
   std::lock_guard lock(mutex_);
   binds_ = std::move(fresh);
+  hover_click_.Reset(key_down_[static_cast<u16>(VirtualKey::kRButton)]);
+}
+
+void KeyboardMousePad::ResetHoverGesture() {
+  if (!PartialHover().enabled || !PartialHover().double_click) return;
+  std::lock_guard lock(mutex_);
+  // Retain the physical held bit: a reset cannot turn a repeated down into
+  // another press. A held partial press reverts to ordinary full pressure.
+  hover_click_.Reset(key_down_[static_cast<u16>(VirtualKey::kRButton)]);
 }
 
 bool KeyboardMousePad::IsEnabled() const {
@@ -259,18 +284,21 @@ bool KeyboardMousePad::IsPressed(size_t index) const {
 
 Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceID id) {
   if (!IsEnabled() || id != kKeyboardMouseDevice) {
+    ResetHoverGesture();
     return std::unexpected(NotConnected());
   }
   if (IsPassthrough()) {
+    ResetHoverGesture();
     return Err<rex::hid::PadState>(ErrorCategory::kNotFound,
                                    "passthrough keeps the user free for a pad");
   }
 
   // Report after the HID module has registered its logging category.
   static const bool reported = [] {
-    REXHID_INFO("IronMan: partial-hover input experiment {} (key={}, pressure 128; existing left-trigger bind required)",
+    REXHID_INFO("IronMan: partial-hover input experiment {} (style={}, key={}, double_click_ms={}, pressure 128; existing left-trigger bind required)",
         PartialHover().enabled ? "on" : "off",
-        rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_KEY").value_or("V"));
+        rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_STYLE").value_or("modifier"),
+        rex::platform::GetEnvironmentValue("IRONMAN_PARTIAL_HOVER_KEY").value_or("V"), PartialHover().interval.count());
     return true;
   }();
   (void)reported;
@@ -389,13 +417,28 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
     state.buttons = buttons;
     state.left_trigger = IsPressed(kBindLeftTrigger) ? 0xFF : 0;
     const auto& partial = PartialHover();
-    if (partial.enabled && state.left_trigger && key_down_[static_cast<u16>(partial.key)]) {
+    if (partial.enabled && !partial.double_click && state.left_trigger && key_down_[static_cast<u16>(partial.key)]) {
       const bool conflict = std::ranges::any_of(binds_, [&](const auto& chords) {
         return std::ranges::any_of(chords, [&](const KeyChord& chord) { return chord.key == partial.key; });
       });
       // Original ControlManager.lua maps nonzero LT below .99 to hoverVal=0;
       // 128/255 is safely inside that band, not a new guest movement threshold.
       if (!conflict) state.left_trigger = 128;
+    }
+    if (partial.enabled && partial.double_click && hover_click_.Partial() &&
+        captured_.load(std::memory_order_relaxed) && ui_blocks_.load(std::memory_order_relaxed) == 0) {
+      bool rmb = false;
+      bool other = false;
+      const auto modifiers = HeldModifiers(key_down_);
+      for (const auto& chord : binds_[kBindLeftTrigger]) {
+        const auto index = static_cast<u16>(chord.key);
+        if (chord.modifiers != modifiers || index >= 256 || !key_down_[index]) continue;
+        if (chord.key == VirtualKey::kRButton && chord.modifiers == KeyModifiers::kNone) rmb = true;
+        else other = true;
+      }
+      // Z/other existing trigger binds retain full pressure even during the
+      // RMB gesture. No gesture applies if RMB no longer feeds left trigger.
+      if (rmb && !other) state.left_trigger = 128;
     }
     state.right_trigger = IsPressed(kBindRightTrigger) ? 0xFF : 0;
     state.thumb_lx = clamp16(lx);
@@ -534,6 +577,19 @@ void KeyboardMousePad::OnButton(const InputEvent& event, bool down) {
       SetKeyState(std::to_underlying(VirtualKey::kLButton), down);
       break;
     case MouseButton::kRight:
+      if (PartialHover().enabled && PartialHover().double_click) {
+        const bool eligible = !IsPassthrough() && captured_.load(std::memory_order_relaxed) &&
+            ui_blocks_.load(std::memory_order_relaxed) == 0 &&
+            HeldModifiers(key_down_) == KeyModifiers::kNone &&
+            std::ranges::any_of(binds_[kBindLeftTrigger], [](const KeyChord& chord) {
+              return chord.key == VirtualKey::kRButton && chord.modifiers == KeyModifiers::kNone;
+            });
+        if (eligible) {
+          hover_click_.Edge(down, event.repeat, HoverClickGesture::Clock::now(), PartialHover().interval);
+        } else {
+          hover_click_.Reset(down);
+        }
+      }
       SetKeyState(std::to_underlying(VirtualKey::kRButton), down);
       break;
     case MouseButton::kMiddle:
@@ -574,6 +630,7 @@ void KeyboardMousePad::OnFocusLost() {
   pointer_lock_.store(false, std::memory_order_relaxed);
   std::lock_guard lock(mutex_);
   std::memset(key_down_, 0, sizeof(key_down_));
+  hover_click_.Reset();
   mouse_dx_ = 0.0f;
   mouse_dy_ = 0.0f;
 }
