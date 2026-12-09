@@ -107,7 +107,7 @@ inline rex::kernel::X_RESULT TakeInputKeystroke(rex::hid::IInputSystem& input, u
   const u32 first = any_user ? 0 : query;
   const u32 last = any_user ? rex::hid::IInputSystem::kMaxUsers : query + 1;
   for (u32 candidate = first; candidate < last; ++candidate) {
-    if (input.GetState(candidate)) {
+    if (input.GetCapabilities(candidate)) {
       return rex::kernel::X_ERROR_EMPTY;
     }
   }
