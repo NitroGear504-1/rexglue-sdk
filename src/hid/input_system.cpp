@@ -13,6 +13,7 @@
 
 #include "hid/binding_set.h"
 #include "hid/input_internal.h"
+#include "hid/input_probe.h"
 #include "hid/key_capture.h"
 
 namespace rex::hid {
@@ -94,6 +95,7 @@ struct InputSystem::State {
   std::atomic<bool> moved{false};
   std::atomic<f32> motion_dx{0.0f};
   std::atomic<f32> motion_dy{0.0f};
+  std::atomic<double> motion_added_dx{0.0};
   std::atomic<i32> wheel_accum{0};
   std::atomic<f32> wheel_remainder{0.0f};
   std::atomic<i32> wheel_taken{0};
@@ -116,8 +118,8 @@ struct InputSystem::State {
   void RefreshDevicesLocked(std::vector<ConnectionEvent>& events);
   const detail::Device* FindDeviceLocked(const detail::DeviceKey& key) const;
   bool ChooseDeviceLocked(u32 user, detail::DeviceKey& out) const;
-  Result<rex::hid::PadState> ReadRawLocked(u32 user);
-  Result<InputSystem::PadReading> ReadUserLocked(u32 user);
+  Result<rex::hid::PadState> ReadRawLocked(u32 user, detail::MouseProbeSample* probe);
+  Result<InputSystem::PadReading> ReadUserLocked(u32 user, detail::MouseProbeSample* probe);
   void UpdateConnectionsLocked(std::vector<ConnectionEvent>& events);
   void Fire(const std::vector<ConnectionEvent>& events) const;
 };
@@ -222,12 +224,17 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
   return true;
 }
 
-Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
+Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
+                                                             detail::MouseProbeSample* probe) {
   if (user >= detail::kMaxUsers || users[user].empty()) {
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
   rex::hid::PadState merged;
   bool any = false;
+  rex::hid::PadState controller;
+  bool controller_any = false;
+  i32 keyboard_rx = 0;
+  i32 keyboard_ry = 0;
   for (const detail::DeviceKey& key : users[user]) {
     auto state = sources[key.source]->GetDeviceState(key.id);
     if (!state) {
@@ -235,6 +242,17 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
     }
     if (key.source == keyboard_mouse_source && !IsActive()) {
       *state = rex::hid::PadState{};
+    }
+    if (key.source == keyboard_mouse_source) {
+      keyboard_rx = state->thumb_rx;
+      keyboard_ry = state->thumb_ry;
+    } else {
+      if (!controller_any) {
+        controller = *state;
+        controller_any = true;
+      } else {
+        detail::MergeInto(controller, *state);
+      }
     }
     active.Observe(user, key, *state);
     u16 pressed = sources[key.source]->TakeDevicePresses(key.id);
@@ -263,11 +281,22 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
   }
   detail::ApplyDeadzones(merged, owner.GetSettings().left_stick_deadzone.Get(),
                          owner.GetSettings().right_stick_deadzone.Get());
+  if (probe) {
+    probe->valid = true;
+    probe->devices = static_cast<u32>(users[user].size());
+    probe->keyboard_rx = keyboard_rx;
+    probe->keyboard_ry = keyboard_ry;
+    probe->controller_rx = controller_any ? controller.thumb_rx : 0;
+    probe->controller_ry = controller_any ? controller.thumb_ry : 0;
+    probe->merged_rx = merged.thumb_rx;
+    probe->merged_ry = merged.thumb_ry;
+  }
   return merged;
 }
 
-Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user) {
-  auto raw = ReadRawLocked(user);
+Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user,
+                                                                    detail::MouseProbeSample* probe) {
+  auto raw = ReadRawLocked(user, probe);
   if (!raw) {
     return std::unexpected(raw.error());
   }
@@ -400,14 +429,25 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
   State& state = *state_;
   std::vector<ConnectionEvent> events;
   Result<PadReading> result = std::unexpected(NotFound("input is not started"));
+  detail::MouseProbeSample probe;
   {
     std::lock_guard lock(state.mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
-      result = state.ReadUserLocked(user);
+      result = state.ReadUserLocked(user, &probe);
     }
   }
   state.Fire(events);
+  if (probe.valid && user == 0) {
+    detail::MouseProbeLog<1> log;
+    if (log.ShouldLog()) {
+      REXHID_INFO(
+          "IRONMAN_MOUSE_PROBE merged devices={} keyboard_rx={} keyboard_ry={} controller_rx={} "
+          "controller_ry={} merged_rx={} merged_ry={}",
+          probe.devices, probe.keyboard_rx, probe.keyboard_ry, probe.controller_rx,
+          probe.controller_ry, probe.merged_rx, probe.merged_ry);
+    }
+  }
   return result;
 }
 
@@ -527,7 +567,7 @@ Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSour
           result = state.keyboard_mouse->TakeKeystroke();
         }
         if (!result && HasFlags(sources, KeystrokeSource::kPad)) {
-          auto reading = state.ReadUserLocked(candidate);
+          auto reading = state.ReadUserLocked(candidate, nullptr);
           if (reading) {
             result = state.synth[candidate].Next(reading->state, Clock::GetGuestUptimeMillis());
           }
@@ -606,7 +646,7 @@ void InputSystem::ReleaseUIBlock() {
     if (state.started) {
       state.RefreshDevicesLocked(events);
       for (u32 user = 0; user < detail::kMaxUsers; ++user) {
-        if (auto raw = state.ReadRawLocked(user)) {
+        if (auto raw = state.ReadRawLocked(user, nullptr)) {
           state.consumed[user] |= raw->buttons;
         }
       }
@@ -647,9 +687,23 @@ void InputSystem::OnInputEvent(InputEvent& event) {
           state.captured.load(std::memory_order_relaxed) &&
           (state.keyboard_mouse->IsPointerLockWanted() ||
            state.requested_mode.load(std::memory_order_relaxed) == PointerMode::kLocked);
+      {
+        detail::MouseProbeLog<4> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO(
+              "IRONMAN_MOUSE_PROBE gate locked={} focused={} captured={} pointer_lock={} mode={} "
+              "added={:.0f}",
+              locked ? 1 : 0, state.focused.load(std::memory_order_relaxed) ? 1 : 0,
+              state.captured.load(std::memory_order_relaxed) ? 1 : 0,
+              state.keyboard_mouse->IsPointerLockWanted() ? 1 : 0,
+              static_cast<int>(state.requested_mode.load(std::memory_order_relaxed)),
+              state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       if (locked) {
         state.motion_dx.fetch_add(event.dx, std::memory_order_relaxed);
         state.motion_dy.fetch_add(event.dy, std::memory_order_relaxed);
+        state.motion_added_dx.fetch_add(static_cast<double>(event.dx), std::memory_order_relaxed);
       } else {
         const f32 previous_x = state.x.exchange(event.x, std::memory_order_relaxed);
         const f32 previous_y = state.y.exchange(event.y, std::memory_order_relaxed);
@@ -677,9 +731,24 @@ void InputSystem::OnInputEvent(InputEvent& event) {
     }
     case Type::kFocusGained:
       state.focused.store(true, std::memory_order_relaxed);
+      {
+        detail::MouseProbeLog<5> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO("IRONMAN_MOUSE_PROBE focus gained added={:.0f}",
+                      state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       break;
     case Type::kFocusLost:
       state.focused.store(false, std::memory_order_relaxed);
+      {
+        detail::MouseProbeLog<6> probe;
+        if (probe.ShouldLog()) {
+          REXHID_INFO("IRONMAN_MOUSE_PROBE focus lost pending_dx={:.0f} added={:.0f}",
+                      state.motion_dx.load(std::memory_order_relaxed),
+                      state.motion_added_dx.load(std::memory_order_relaxed));
+        }
+      }
       for (auto& word : state.keys) {
         word.store(0, std::memory_order_relaxed);
       }

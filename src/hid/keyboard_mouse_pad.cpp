@@ -18,6 +18,7 @@
 #include <rex/hid/pad.h>
 
 #include "hid/input_internal.h"
+#include "hid/input_probe.h"
 
 namespace rex::hid::detail {
 
@@ -26,6 +27,10 @@ namespace {
 constexpr rex::hid::PadDeviceID kKeyboardMouseDevice = rex::hid::PadDeviceID{0x4D4E4B00};
 constexpr size_t kMaxQueuedKeystrokes = 256;
 constexpr f64 kMouseBaseScale = 200.0;
+
+std::atomic<u32> g_probe_motion_events{0};
+std::atomic<double> g_probe_motion_dx{0.0};
+std::atomic<double> g_probe_motion_dy{0.0};
 
 KeyModifiers HeldModifiers(const bool (&key_down)[256]) {
   KeyModifiers mods = KeyModifiers::kNone;
@@ -262,67 +267,115 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
   const bool focused = focused_.load(std::memory_order_relaxed);
   pointer_lock_.store(settings_.mnk_mouse.Get() && focused, std::memory_order_relaxed);
   if (!focused) {
+    MouseProbeLog<2> probe;
+    if (probe.ShouldLog()) {
+      REXHID_INFO(
+          "IRONMAN_MOUSE_PROBE virtual focused=0 pointer_lock=0 mouse={} sens={:.2f} invert_y={} "
+          "acc_dx=0.0 acc_dy=0.0 rx=0 ry=0",
+          settings_.mnk_mouse.Get() ? 1 : 0, settings_.mnk_sensitivity.Get(),
+          settings_.mnk_invert_y.Get() ? 1 : 0);
+    }
     return rex::hid::PadState{};
   }
 
-  std::lock_guard guard(mutex_);
-
   rex::hid::PadState state;
-  u16 buttons = 0;
-  for (const auto& [index, bit] : kButtonBinds) {
-    if (IsPressed(index)) {
-      buttons |= bit;
+  double probe_acc_dx = 0.0;
+  double probe_acc_dy = 0.0;
+  i32 probe_rx = 0;
+  i32 probe_ry = 0;
+  {
+    std::lock_guard guard(mutex_);
+    u16 buttons = 0;
+    for (const auto& [index, bit] : kButtonBinds) {
+      if (IsPressed(index)) {
+        buttons |= bit;
+      }
     }
+
+    i32 lx = 0;
+    i32 ly = 0;
+    i32 rx = 0;
+    i32 ry = 0;
+    if (IsPressed(kBindLStickLeft)) {
+      lx -= INT16_MAX;
+    }
+    if (IsPressed(kBindLStickRight)) {
+      lx += INT16_MAX;
+    }
+    if (IsPressed(kBindLStickUp)) {
+      ly += INT16_MAX;
+    }
+    if (IsPressed(kBindLStickDown)) {
+      ly -= INT16_MAX;
+    }
+    if (IsPressed(kBindRStickLeft)) {
+      rx -= INT16_MAX;
+    }
+    if (IsPressed(kBindRStickRight)) {
+      rx += INT16_MAX;
+    }
+    if (IsPressed(kBindRStickUp)) {
+      ry += INT16_MAX;
+    }
+    if (IsPressed(kBindRStickDown)) {
+      ry -= INT16_MAX;
+    }
+
+    if (settings_.mnk_mouse.Get()) {
+      const f64 sensitivity = settings_.mnk_sensitivity.Get();
+      const f64 scale = sensitivity * kMouseBaseScale;
+      const f64 y_sign = settings_.mnk_invert_y.Get() ? 1.0 : -1.0;
+      // The limit keeps the mouse inside the title stick deadzone when the
+      // native mouse camera path owns the rotation.
+      const f64 limit = static_cast<f64>(settings_.mnk_stick_limit.Get());
+      const i32 carrier = settings_.mnk_stick_carrier.Get();
+      if (mouse_dx_ != 0.0f) {
+        const i32 contribution = static_cast<i32>(
+            std::clamp(static_cast<f64>(mouse_dx_) * scale, -limit, limit));
+        // The carrier follows the direction of the mouse, so it never cancels
+        // the mouse contribution and the stick leaves the title deadzone in
+        // every direction.
+        const i32 direction = contribution != 0 ? (contribution > 0 ? 1 : -1)
+                                                : (mouse_dx_ > 0.0f ? 1 : -1);
+        rx += direction * carrier + contribution;
+      }
+      if (mouse_dy_ != 0.0f) {
+        const i32 contribution = static_cast<i32>(
+            std::clamp(static_cast<f64>(mouse_dy_) * scale * y_sign, -limit, limit));
+        const i32 direction = contribution != 0 ? (contribution > 0 ? 1 : -1)
+                                                : (mouse_dy_ > 0.0f ? 1 : -1);
+        ry += direction * carrier + contribution;
+      }
+    }
+    probe_acc_dx = static_cast<double>(mouse_dx_);
+    probe_acc_dy = static_cast<double>(mouse_dy_);
+    probe_rx = rx;
+    probe_ry = ry;
+    mouse_dx_ = 0.0f;
+    mouse_dy_ = 0.0f;
+
+    auto clamp16 = [](i32 value) {
+      return static_cast<i16>(
+          std::clamp(value, static_cast<i32>(INT16_MIN), static_cast<i32>(INT16_MAX)));
+    };
+    state.buttons = buttons;
+    state.left_trigger = IsPressed(kBindLeftTrigger) ? 0xFF : 0;
+    state.right_trigger = IsPressed(kBindRightTrigger) ? 0xFF : 0;
+    state.thumb_lx = clamp16(lx);
+    state.thumb_ly = clamp16(ly);
+    state.thumb_rx = clamp16(rx);
+    state.thumb_ry = clamp16(ry);
   }
 
-  i32 lx = 0;
-  i32 ly = 0;
-  i32 rx = 0;
-  i32 ry = 0;
-  if (IsPressed(kBindLStickLeft)) {
-    lx -= INT16_MAX;
+  MouseProbeLog<2> probe;
+  if (probe.ShouldLog()) {
+    REXHID_INFO(
+        "IRONMAN_MOUSE_PROBE virtual focused=1 pointer_lock={} mouse={} sens={:.2f} invert_y={} "
+        "acc_dx={:.1f} acc_dy={:.1f} rx={} ry={}",
+        pointer_lock_.load(std::memory_order_relaxed) ? 1 : 0, settings_.mnk_mouse.Get() ? 1 : 0,
+        settings_.mnk_sensitivity.Get(), settings_.mnk_invert_y.Get() ? 1 : 0, probe_acc_dx,
+        probe_acc_dy, probe_rx, probe_ry);
   }
-  if (IsPressed(kBindLStickRight)) {
-    lx += INT16_MAX;
-  }
-  if (IsPressed(kBindLStickUp)) {
-    ly += INT16_MAX;
-  }
-  if (IsPressed(kBindLStickDown)) {
-    ly -= INT16_MAX;
-  }
-  if (IsPressed(kBindRStickLeft)) {
-    rx -= INT16_MAX;
-  }
-  if (IsPressed(kBindRStickRight)) {
-    rx += INT16_MAX;
-  }
-  if (IsPressed(kBindRStickUp)) {
-    ry += INT16_MAX;
-  }
-  if (IsPressed(kBindRStickDown)) {
-    ry -= INT16_MAX;
-  }
-
-  if (settings_.mnk_mouse.Get()) {
-    const f64 sensitivity = settings_.mnk_sensitivity.Get();
-    rx += static_cast<i32>(static_cast<f64>(mouse_dx_) * sensitivity * kMouseBaseScale);
-    ry += static_cast<i32>(static_cast<f64>(-mouse_dy_) * sensitivity * kMouseBaseScale);
-  }
-  mouse_dx_ = 0.0f;
-  mouse_dy_ = 0.0f;
-
-  auto clamp16 = [](i32 value) {
-    return static_cast<i16>(
-        std::clamp(value, static_cast<i32>(INT16_MIN), static_cast<i32>(INT16_MAX)));
-  };
-  state.buttons = buttons;
-  state.left_trigger = IsPressed(kBindLeftTrigger) ? 0xFF : 0;
-  state.right_trigger = IsPressed(kBindRightTrigger) ? 0xFF : 0;
-  state.thumb_lx = clamp16(lx);
-  state.thumb_ly = clamp16(ly);
-  state.thumb_rx = clamp16(rx);
-  state.thumb_ry = clamp16(ry);
   return state;
 }
 
@@ -491,9 +544,20 @@ void KeyboardMousePad::OnMotion(const InputEvent& event) {
   if (!IsEnabled() || !focused_.load(std::memory_order_relaxed)) {
     return;
   }
-  std::lock_guard lock(mutex_);
-  mouse_dx_ += event.dx;
-  mouse_dy_ += event.dy;
+  {
+    std::lock_guard lock(mutex_);
+    mouse_dx_ += event.dx;
+    mouse_dy_ += event.dy;
+  }
+  MouseProbeLog<0> probe;
+  if (probe.ShouldLog()) {
+    const u32 events = g_probe_motion_events.fetch_add(1) + 1;
+    const double sum_dx = g_probe_motion_dx.fetch_add(event.dx) + event.dx;
+    const double sum_dy = g_probe_motion_dy.fetch_add(event.dy) + event.dy;
+    REXHID_INFO(
+        "IRONMAN_MOUSE_PROBE motion dx={:.1f} dy={:.1f} events={} sum_dx={:.1f} sum_dy={:.1f}",
+        static_cast<double>(event.dx), static_cast<double>(event.dy), events, sum_dx, sum_dy);
+  }
 }
 
 void KeyboardMousePad::OnFocusLost() {
