@@ -1,3 +1,4 @@
+#include "gpu/xenos/diagnostic_timing.h"
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -257,6 +258,7 @@ ID3D12RootSignature* D3D12CommandProcessor::GetRootSignature(const DXBCShader* v
     return tessellated ? root_signature_bindless_ds_ : root_signature_bindless_vs_;
   }
 
+  std::lock_guard<std::mutex> lock(root_signatures_mutex_);
   D3D12_SHADER_VISIBILITY vertex_visibility =
       tessellated ? D3D12_SHADER_VISIBILITY_DOMAIN : D3D12_SHADER_VISIBILITY_VERTEX;
 
@@ -1794,6 +1796,7 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
 
 void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                       u32 frontbuffer_height) {
+  diagnostic::Report();
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
@@ -1826,6 +1829,18 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
     return;
   }
   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
+  if (diagnostic::Enabled()) {
+    static u32 reported_width = 0, reported_height = 0;
+    if (reported_width != frontbuffer_width_unscaled ||
+        reported_height != frontbuffer_height_unscaled) {
+      reported_width = frontbuffer_width_unscaled;
+      reported_height = frontbuffer_height_unscaled;
+      REXGPU_INFO("IRONMAN_SURFACE guest={}x{} resource={}x{} packet={}x{}",
+          frontbuffer_width_unscaled, frontbuffer_height_unscaled,
+          swap_texture_desc.Width, swap_texture_desc.Height,
+          frontbuffer_width, frontbuffer_height);
+    }
+  }
   // Swap textures may be allocation padded, so use the swap packet region scaled to the source.
   u32 source_width_scaled = static_cast<u32>(swap_texture_desc.Width);
   u32 source_height_scaled = static_cast<u32>(swap_texture_desc.Height);
@@ -2150,6 +2165,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
                                       [[maybe_unused]] u32 index_count,
                                       [[maybe_unused]] IndexBuffer* index_buffer_info,
                                       [[maybe_unused]] bool major_mode_explicit) {
+  diagnostic::Scope draw_scope(diagnostic::Stage::kDraw);
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -2273,8 +2289,13 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
     return false;
   }
   if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+    if (GetXenosSettings().async_shader_compilation.Get()) {
+      diagnostic::Scope skipped(diagnostic::Stage::kAsyncSkippedDraw);
+    }
     return true;
   }
+  // Acquire the ready state before reading translation metadata/root signature.
+  root_signature = pipeline_cache_->GetRootSignatureByHandle(pipeline_handle);
 
   // Updating textures may bind pipelines.
   u32 used_texture_mask =

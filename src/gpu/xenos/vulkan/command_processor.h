@@ -31,6 +31,7 @@
 #include <rex/xenos/register.h>
 #include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+#include "gpu/xenos/vulkan/gpu_timestamp_probe.h"
 #include "gpu/xenos/vulkan/vulkan_xenos_graphics_driver.h"
 #include "gpu/xenos/vulkan/pipeline_cache.h"
 #include "gpu/xenos/vulkan/primitive_processor.h"
@@ -302,6 +303,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct CommandBuffer {
     VkCommandPool pool;
     VkCommandBuffer buffer;
+    std::shared_ptr<GpuTimestampProbe> probe;
   };
 
   struct SparseBufferBind {

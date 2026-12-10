@@ -10,6 +10,7 @@
  */
 
 #include "thirdparty/dxbc/DXBCChecksum.h"
+#include "gpu/xenos/diagnostic_timing.h"
 
 #ifndef XXH_INLINE_ALL
 #define XXH_INLINE_ALL
@@ -56,6 +57,7 @@
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
 
 namespace rex::gpu::d3d12 {
+namespace { thread_local bool pipeline_creation_worker = false; }
 
 namespace shaders {
 #include "../shaders/bytecode/d3d12_5_1/adaptive_quad_hs.h"
@@ -314,8 +316,8 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
   }
 
   u64 shader_storage_initialization_start = rex::Clock::GetHostTickCount();
-  auto shader_storage_file_path =
-      shader_storage_shareable_root / std::format("{:08X}.xsh", title_id);
+  auto shader_storage_file_path = ShaderStorageFilePath(
+      shader_storage_shareable_root, title_id, "d3d12", ShaderStoredHeader::kVersion);
   storage_.shader_file_path = shader_storage_file_path;
   if (!platform::OpenStorageFile(storage_.shader_file, shader_storage_file_path)) {
     REXGPU_ERROR(
@@ -687,19 +689,23 @@ void PipelineCache::EndSubmission() {
   if (storage_.shader_file_flush_needed || storage_.pipeline_file_flush_needed) {
     {
       std::lock_guard<std::mutex> lock(storage_.write_request_lock);
-      if (storage_.shader_file_flush_needed) {
+      if (storage_.shader_file_flush_needed.exchange(false)) {
         storage_.write_flush_shaders = true;
       }
-      if (storage_.pipeline_file_flush_needed) {
+      if (storage_.pipeline_file_flush_needed.exchange(false)) {
         storage_.write_flush_pipelines = true;
       }
     }
     storage_.write_request_cond.notify_one();
-    storage_.shader_file_flush_needed = false;
-    storage_.pipeline_file_flush_needed = false;
+
   }
-  if (!creation_threads_.empty() &&
-      !command_processor_.GetXenosSettings().async_shader_compilation.Get()) {
+  if (command_processor_.GetXenosSettings().async_shader_compilation.Get() &&
+      command_processor_.GetD3D12Settings().async_pipeline_nonblocking.Get()) {
+    creation_request_cond_.notify_all();
+    return; // Draws poll the atomic ready state; never drain/join on presentation.
+  }
+  diagnostic::Scope drain_scope(diagnostic::Stage::kPipelineDrain);
+  if (!creation_threads_.empty()) {
     CreateQueuedPipelinesOnProcessorThread();
     bool await_creation_completion_event;
     {
@@ -844,7 +850,9 @@ bool PipelineCache::ConfigurePipeline(
   REX_ASSERT(root_signature_out != nullptr);
 
   bool use_async = command_processor_.GetXenosSettings().async_shader_compilation.Get() &&
-                   !creation_threads_.empty() && pixel_shader != nullptr;
+                   !creation_threads_.empty() &&
+                   !vertex_shader->GetShader().GetMemExportEMWritten() &&
+                   !(pixel_shader && pixel_shader->GetShader().GetMemExportEMWritten());
 
   // Edge flags are not supported as polygon primitives are not.
   REX_ASSERT(register_file_.Get<xenos::reg::SQ_PROGRAM_CNTL>().vs_export_mode !=
@@ -857,7 +865,7 @@ bool PipelineCache::ConfigurePipeline(
     vertex_shader->GetShader().AnalyzeUcode(
         ucode_disasm_buffer_, command_processor_.GetXenosSettings().dump_shaders.Get());
   }
-  if (!vertex_shader->IsTranslated() && !use_async) {
+  if (!use_async) {
     std::lock_guard<std::mutex> lock(translation_request_lock_);
     if (!vertex_shader->IsTranslated()) {
       if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader, dxbc_converter_, dxc_utils_,
@@ -881,7 +889,7 @@ bool PipelineCache::ConfigurePipeline(
     return false;
   }
   if (pixel_shader != nullptr) {
-    if (!pixel_shader->IsTranslated() && !use_async) {
+    if (!use_async) {
       std::lock_guard<std::mutex> lock(translation_request_lock_);
       if (!pixel_shader->IsTranslated()) {
         pixel_shader->GetShader().AnalyzeUcode(
@@ -903,7 +911,7 @@ bool PipelineCache::ConfigurePipeline(
         }
       }
     }
-    if (pixel_shader->IsTranslated() && !pixel_shader->IsValid()) {
+    if (!use_async && !pixel_shader->IsValid()) {
       return false;
     }
   }
@@ -986,6 +994,9 @@ bool PipelineCache::TranslateAnalyzedShader(DXBCShaderTranslator& translator,
                                             D3D12Shader::D3D12Translation& translation,
                                             IDxbcConverter* dxbc_converter, IDxcUtils* dxc_utils,
                                             IDxcCompiler* dxc_compiler) {
+  diagnostic::Scope translate_scope(diagnostic::Stage::kShaderTranslate);
+  diagnostic::Scope thread_scope(pipeline_creation_worker
+      ? diagnostic::Stage::kShaderTranslateWorker : diagnostic::Stage::kShaderTranslateProcessor);
   D3D12Shader& shader = static_cast<D3D12Shader&>(translation.GetShader());
 
   translator.SetOptions(GetDXBCOptions());
@@ -1191,13 +1202,13 @@ bool PipelineCache::GetCurrentStateDescription(
   bool edram_rov_used =
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
 
-  runtime_description_out.root_signature = command_processor_.GetRootSignature(
+  runtime_description_out.root_signature = for_placeholder ? nullptr : command_processor_.GetRootSignature(
       static_cast<const DXBCShader*>(&vertex_shader->GetShader()),
       (pixel_shader && !for_placeholder)
           ? static_cast<const DXBCShader*>(&pixel_shader->GetShader())
           : nullptr,
       tessellated);
-  if (runtime_description_out.root_signature == nullptr) {
+  if (!for_placeholder && runtime_description_out.root_signature == nullptr) {
     return false;
   }
 
@@ -2369,6 +2380,9 @@ const std::vector<u32>& PipelineCache::GetGeometryShader(GeometryShaderKey key) 
 
 ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
     const PipelineRuntimeDescription& runtime_description) {
+  diagnostic::Scope create_scope(diagnostic::Stage::kPipelineCreate);
+  diagnostic::Scope thread_scope(pipeline_creation_worker
+      ? diagnostic::Stage::kPipelineCreateWorker : diagnostic::Stage::kPipelineCreateProcessor);
   const PipelineDescription& description = runtime_description.description;
 
   if (runtime_description.pixel_shader != nullptr) {
@@ -2808,12 +2822,17 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
     if (!translation) {
       return true;
     }
+    std::lock_guard<std::mutex> lock(translation_request_lock_);
     if (!translation->IsTranslated()) {
-      std::lock_guard<std::mutex> lock(translation_request_lock_);
-      if (!translation->IsTranslated()) {
-        string::StringBuffer ucode_disasm_buffer;
-        translation->GetShader().AnalyzeUcode(
-            ucode_disasm_buffer, command_processor_.GetXenosSettings().dump_shaders.Get());
+      {
+        // Microcode analysis is complete before publication to the worker queue.
+        REX_ASSERT(translation->GetShader().IsUcodeAnalyzed());
+        if (!translation->GetShader().IsUcodeAnalyzed()) {
+          // Upstream analyses here as a fallback; the fork's path analyses earlier.
+          string::StringBuffer ucode_disasm_buffer;
+          translation->GetShader().AnalyzeUcode(
+              ucode_disasm_buffer, command_processor_.GetXenosSettings().dump_shaders.Get());
+        }
         if (!TranslateAnalyzedShader(*shader_translator_, *translation, dxbc_converter_, dxc_utils_,
                                      dxc_compiler_)) {
           REXGPU_FAIL(false, "Failed to translate queued {} shader", shader_type);
@@ -2848,12 +2867,16 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
     if (!translate_pending_shader(pending_pixel, "pixel")) {
       return false;
     }
+  }
+  {
     bool tessellated = Shader::IsHostVertexShaderTypeDomain(
         DXBCShaderTranslator::Modification(runtime_description.vertex_shader->GetModification())
             .vertex.host_vertex_shader_type);
     ID3D12RootSignature* root_signature = command_processor_.GetRootSignature(
         static_cast<const DXBCShader*>(&runtime_description.vertex_shader->GetShader()),
-        static_cast<const DXBCShader*>(&pending_pixel->GetShader()), tessellated);
+        runtime_description.pixel_shader
+            ? static_cast<const DXBCShader*>(&runtime_description.pixel_shader->GetShader())
+            : nullptr, tessellated);
     if (!root_signature) {
       return false;
     }
@@ -2865,6 +2888,7 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
 }
 
 void PipelineCache::CreationThread(size_t thread_index) {
+  pipeline_creation_worker = true;
   while (true) {
     Pipeline* pipeline_to_create = nullptr;
 

@@ -335,6 +335,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
   static constexpr u32 kSPIRVMagicToolID = 26;
 
   struct Features {
+    bool fsi_single_sample_coverage = false;
     explicit Features(const gpu::vulkan::VulkanDevice* vulkan_device);
     explicit Features(bool all = false);
 

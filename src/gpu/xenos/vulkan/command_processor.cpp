@@ -37,6 +37,7 @@
 #include <rex/title.h>
 #include <rex/xenos/register.h>
 #include "gpu/xenos/vulkan/command_processor.h"
+#include "gpu/xenos/diagnostic_timing.h"
 #include "gpu/xenos/physical_memory.h"
 #include "gpu/xenos/host/present_policy.h"
 #include "gpu/xenos/vulkan/pipeline_cache.h"
@@ -2134,6 +2135,7 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 
 void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                        u32 frontbuffer_height) {
+  diagnostic::Report();
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
@@ -2157,6 +2159,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
       GetVulkanSettings().async_skip_incomplete_frames.Get() &&
       frame_used_async_placeholder_pipeline_;
   if (skip_present_due_async_placeholder) {
+    diagnostic::Scope held_frame(diagnostic::Stage::kAsyncHeldFrame);
     static bool skipped_incomplete_frame_logged = false;
     if (!skipped_incomplete_frame_logged) {
       skipped_incomplete_frame_logged = true;
@@ -3410,6 +3413,7 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type,
 
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index_count,
                                        IndexBuffer* index_buffer_info, bool major_mode_explicit) {
+  diagnostic::Scope timing(diagnostic::Stage::kDraw);
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -3562,8 +3566,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
         pixel_shader ? static_cast<VulkanShader::VulkanTranslation*>(
                            pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
                      : nullptr;
-    if (!pipeline_cache_->TranslateShaders(vertex_shader_translation, pixel_shader_translation)) {
+    bool translation_pending = false;
+    if (!pipeline_cache_->TranslateShaders(vertex_shader_translation, pixel_shader_translation, &translation_pending)) {
       return draw_fail("shader_translation");
+    }
+    if (translation_pending) {
+      diagnostic::Scope skipped_draw(diagnostic::Stage::kAsyncSkippedDraw);
+      frame_used_async_placeholder_pipeline_ = true;
+      return true;
     }
 
     // Sampler bindings do not depend on the shader modification, so they repeat on iteration 2.
@@ -3644,7 +3654,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   // Reload the handle state to see async hot swaps completed since configuration.
   pipeline_cache_->GetPipelineAndLayoutByHandle(pipeline_handle, pipeline, pipeline_layout_provider,
                                                 &pipeline_is_placeholder);
-  if (GetXenosSettings().async_shader_compilation.Get() && pipeline_is_placeholder) {
+  if (pipeline_is_placeholder) {
+    diagnostic::Scope skipped_draw(diagnostic::Stage::kAsyncSkippedDraw);
     frame_used_async_placeholder_pipeline_ = true;
     return true;
   }
@@ -3652,6 +3663,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     return draw_fail("pipeline_lookup");
   }
   if (current_guest_graphics_pipeline_ != pipeline) {
+    if (GpuTimestampProbe::Enabled()) {
+      static std::unordered_map<VkPipeline, bool> described;
+      if (described.emplace(pipeline, true).second) {
+        REXGPU_INFO("IRONMAN_GPU_PIPELINE pipeline={} vs={:016X} ps={:016X} guest_msaa={}",
+                    reinterpret_cast<void*>(pipeline), vertex_shader->GetUcodeDataHash(),
+                    pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
+                    1u << static_cast<u32>(regs.Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples));
+      }
+    }
     deferred_command_buffer_.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     current_guest_graphics_pipeline_ = pipeline;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
@@ -3915,6 +3935,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
 }
 
 bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
+  diagnostic::Scope timing(diagnostic::Stage::kMemexportFull);
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
@@ -3996,6 +4017,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) 
 }
 
 bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
+  diagnostic::Scope timing(diagnostic::Stage::kMemexportFast);
   if (!total_size || memexport_ranges_.empty()) {
     return true;
   }
@@ -4138,6 +4160,7 @@ bool VulkanCommandProcessor::IssueCopy() {
 }
 
 bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+  diagnostic::Scope timing(diagnostic::Stage::kResolveReadback);
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
@@ -4665,6 +4688,7 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(u32 sample_count_address,
 }
 
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submission) {
+  diagnostic::Scope timing(diagnostic::Stage::kFence);
   // Reported once, retrying a wait that cannot succeed is pointless.
   if (device_lost_) {
     return;
@@ -4748,6 +4772,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
     if (command_buffer_pair.first > submission_completed_) {
       break;
     }
+    if (command_buffer_pair.second.probe) command_buffer_pair.second.probe->Report(command_buffer_pair.first);
     command_buffers_writable_.push_back(command_buffer_pair.second);
     command_buffers_submitted_.pop_front();
   }
@@ -4935,6 +4960,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 }
 
 bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+  diagnostic::Scope timing(diagnostic::Stage::kSubmit);
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
@@ -5081,7 +5107,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     if (dfn.vkBeginCommandBuffer(command_buffer.buffer, &command_buffer_begin_info) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
     }
-    deferred_command_buffer_.Execute(command_buffer.buffer);
+    if (GpuTimestampProbe::Enabled() && !command_buffer.probe)
+      command_buffer.probe = std::make_shared<GpuTimestampProbe>(vulkan_device);
+    if (command_buffer.probe) command_buffer.probe->Reset(command_buffer.buffer);
+    deferred_command_buffer_.Execute(command_buffer.buffer, command_buffer.probe.get());
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
     }

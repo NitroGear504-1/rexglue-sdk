@@ -640,6 +640,9 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
         return false;
       }
       host_depth_store_pipelines_[i] = host_depth_store_pipeline;
+      if (GpuTimestampProbe::Enabled())
+        REXGPU_INFO("IRONMAN_GPU_BUILTIN pipeline={} kind=host_depth_store samples={}",
+                    reinterpret_cast<void*>(host_depth_store_pipeline), 1u << i);
     }
 
     // Transfer and clear vertex buffer, for quads of up to tile granularity.
@@ -4156,6 +4159,13 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
       }
     }
   }
+  if (GpuTimestampProbe::Enabled()) {
+    for (VkPipeline pipeline : pipelines) {
+      if (pipeline) REXGPU_INFO("IRONMAN_GPU_BUILTIN pipeline={} kind=edram_ownership_transfer mode={} render_pass={:08X} shader={:08X}",
+                               reinterpret_cast<void*>(pipeline), static_cast<u32>(key.shader_key.mode),
+                               key.render_pass_key.key, key.shader_key.key);
+    }
+  }
   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
 }
 
@@ -5452,6 +5462,10 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
                      : xenos::GetColorRenderTargetFormatName(key.GetColorFormat()));
   }
   dump_pipelines_.emplace(key, pipeline);
+  if (GpuTimestampProbe::Enabled())
+    REXGPU_INFO("IRONMAN_GPU_BUILTIN pipeline={} kind=edram_dump samples={} depth={} format={}",
+                reinterpret_cast<void*>(pipeline), 1u << static_cast<u32>(key.msaa_samples),
+                static_cast<u32>(key.is_depth), static_cast<u32>(key.resource_format));
   return pipeline;
 }
 
