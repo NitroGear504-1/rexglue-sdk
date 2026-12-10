@@ -459,7 +459,7 @@ Result<u16> InputSystem::TakePadPresses(u32 user) {
     std::lock_guard lock(state.mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
-      auto raw = state.ReadRawLocked(user);
+      auto raw = state.ReadRawLocked(user, nullptr);
       if (raw) {
         u16 taken = std::exchange(state.presses[user], u16{0});
         if (state.ui_blocks.load() > 0) {
