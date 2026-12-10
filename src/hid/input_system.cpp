@@ -58,7 +58,7 @@ struct InputSystem::State {
             std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {}
 
   InputSystem& owner;
-  std::mutex mutex;
+  mutable std::mutex mutex;
   std::shared_ptr<ListenerList> listeners;
 
   hid::BindingSet bindings;
@@ -82,6 +82,7 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::array<rex::hid::RightStickSnapshot, detail::kMaxUsers> right_stick_snapshot{};
 
   std::atomic<bool> focused{true};
   std::atomic<bool> captured{true};
@@ -185,6 +186,11 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
   }
   devices = std::move(seen);
   users = detail::AssignUsers(devices, owner.GetSettings().shared_pads.Get());
+  // Invalidate right-stick snapshots when device assignments change, so stale physical
+  // stick values are never exposed after a connect, disconnect, or re-assignment.
+  for (rex::hid::RightStickSnapshot& snap : right_stick_snapshot) {
+    snap = rex::hid::RightStickSnapshot{};
+  }
   UpdateConnectionsLocked(events);
 }
 
@@ -226,7 +232,11 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
 
 Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
                                                              detail::MouseProbeSample* probe) {
-  if (user >= detail::kMaxUsers || users[user].empty()) {
+  if (user >= detail::kMaxUsers) {
+    return std::unexpected(NotFound("no pad is assigned to the user"));
+  }
+  if (users[user].empty()) {
+    right_stick_snapshot[user] = rex::hid::RightStickSnapshot{};
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
   rex::hid::PadState merged;
@@ -243,17 +253,6 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
     if (key.source == keyboard_mouse_source && !IsActive()) {
       *state = rex::hid::PadState{};
     }
-    if (key.source == keyboard_mouse_source) {
-      keyboard_rx = state->thumb_rx;
-      keyboard_ry = state->thumb_ry;
-    } else {
-      if (!controller_any) {
-        controller = *state;
-        controller_any = true;
-      } else {
-        detail::MergeInto(controller, *state);
-      }
-    }
     active.Observe(user, key, *state);
     u16 pressed = sources[key.source]->TakeDevicePresses(key.id);
     for (detail::Device& device : devices) {
@@ -266,11 +265,50 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user,
     if (ui_blocks.load() == 0 && !(key.source == keyboard_mouse_source && !IsActive())) {
       presses[user] |= pressed;
     }
+    // Always merge every answering device into the merged PadState, preserving existing behaviour.
     if (!any) {
       merged = *state;
       any = true;
     } else {
       detail::MergeInto(merged, *state);
+    }
+    // Keyboard/mouse contributes only to the diagnostic probe, never to the physical snapshot.
+    if (key.source == keyboard_mouse_source) {
+      keyboard_rx = state->thumb_rx;
+      keyboard_ry = state->thumb_ry;
+      continue;
+    }
+    // Only physical (non-synthetic) devices feed the right-stick snapshot. The idle device is
+    // synthetic and is therefore excluded here.
+    const detail::Device* device = FindDeviceLocked(key);
+    if (device == nullptr || device->synthetic) {
+      continue;
+    }
+    if (!controller_any) {
+      controller = *state;
+      controller_any = true;
+    } else {
+      detail::MergeInto(controller, *state);
+    }
+  }
+  // Publish or invalidate the physical right-stick snapshot. A failed read (!any) or no physical
+  // controller (!controller_any) invalidates the snapshot so stale nonzero values are never
+  // exposed, including while input is blocked.
+  {
+    const f64 right_deadzone = owner.GetSettings().right_stick_deadzone.Get();
+    const bool blocked = ui_blocks.load(std::memory_order_relaxed) > 0;
+    auto& snap = right_stick_snapshot[user];
+    if (controller_any && any) {
+      rex::hid::PadState ctrl = controller;
+      detail::ApplyDeadzones(ctrl, 0.0, right_deadzone);
+      snap.available = true;
+      snap.valid = true;
+      ++snap.sequence;
+      snap.timestamp = rex::Clock::QueryHostUptimeMillis();
+      snap.thumb_rx = blocked ? 0 : ctrl.thumb_rx;
+      snap.thumb_ry = blocked ? 0 : ctrl.thumb_ry;
+    } else {
+      snap = rex::hid::RightStickSnapshot{};
     }
   }
   if (!any) {
@@ -423,6 +461,10 @@ void InputSystem::Stop() {
   state.revisions.clear();
   state.connected = {};
   state.started = false;
+  // Invalidate every right-stick snapshot on shutdown so no stale values survive.
+  for (rex::hid::RightStickSnapshot& snap : state.right_stick_snapshot) {
+    snap = rex::hid::RightStickSnapshot{};
+  }
 }
 
 Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
@@ -613,6 +655,28 @@ Result<rex::hid::PadInfo> InputSystem::GetPadInfo(u32 user) {
   }
   state.Fire(events);
   return result;
+}
+
+rex::hid::RightStickSnapshot InputSystem::GetRightStickSnapshot(u32 user) const {
+  const State& state = *state_;
+  std::lock_guard lock(state.mutex);
+  if (user >= detail::kMaxUsers) {
+    return {};
+  }
+  auto snap = state.right_stick_snapshot[user];
+  if (state.ui_blocks.load(std::memory_order_relaxed) > 0) {
+    snap.thumb_rx = 0;
+    snap.thumb_ry = 0;
+  }
+  return snap;
+}
+
+rex::hid::RightStickSnapshot REX_HID_API rex::hid::IInputSystem::GetRightStickSnapshot(
+    u32 user) const {
+  if (const auto* concrete = dynamic_cast<const InputSystem*>(this)) {
+    return concrete->GetRightStickSnapshot(user);
+  }
+  return {};
 }
 
 ScopeGuard InputSystem::OnConnectionChange(MoveOnlyFunction<void(u32 user, bool connected)> fn) {
