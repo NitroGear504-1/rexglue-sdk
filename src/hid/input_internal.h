@@ -26,6 +26,8 @@
 #include <rex/setting.h>
 #include <rex/types.h>
 
+#include "hid/partial_hover_gesture.h"
+
 namespace rex::hid::detail {
 
 inline constexpr u32 kMaxUsers = rex::hid::IInputSystem::kMaxUsers;
@@ -222,12 +224,13 @@ inline constexpr std::array<hid::BindingConfig, kBindCount> kKeyBindDescs = {{
 class KeyboardMousePad final : public rex::hid::IInputDriver {
  public:
   KeyboardMousePad(rex::hid::InputSettings& settings, hid::IBindingSet& bindings,
-                   const std::atomic<bool>& focused);
+                   const std::atomic<bool>& focused, const std::atomic<bool>& captured,
+                   const std::atomic<i32>& ui_blocks);
   ~KeyboardMousePad() override;
 
   std::string_view GetName() const override { return "keyboard_mouse"; }
   Result<void> Initialize(IDriverContext&) override { return {}; }
-  void Shutdown() override {}
+  void Shutdown() override { ResetHoverGesture(); }
   u64 GetDeviceRevision() const override;
   void EnumerateDevices(std::vector<rex::hid::PadDevice>& out) override;
   Result<rex::hid::PadState> GetDeviceState(rex::hid::PadDeviceID id) override;
@@ -249,6 +252,7 @@ class KeyboardMousePad final : public rex::hid::IInputDriver {
   bool IsPointerLockWanted() const { return pointer_lock_.load(std::memory_order_relaxed); }
 
   void OnEvent(InputEvent& event);
+  void ResetHoverGesture();
 
   /** Logs bindings that did not parse and reloads the keys. UI thread only. */
   void RefreshBinds();
@@ -268,11 +272,14 @@ class KeyboardMousePad final : public rex::hid::IInputDriver {
   rex::hid::InputSettings& settings_;
   hid::IBindingSet& bindings_;
   const std::atomic<bool>& focused_;
+  const std::atomic<bool>& captured_;
+  const std::atomic<i32>& ui_blocks_;
   mutable std::mutex mutex_;
   std::array<std::vector<KeyChord>, kBindCount> binds_;
   u32 bind_generation_ = 0;
   bool key_down_[256] = {};
   u16 pressed_ = 0;
+  HoverClickGesture hover_click_;
   f32 mouse_dx_ = 0.0f;
   f32 mouse_dy_ = 0.0f;
   std::deque<rex::hid::PadKeystroke> queue_;
